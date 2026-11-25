@@ -25,6 +25,8 @@ import nodomain.freeyourgadget.gadgetbridge.devices.DeviceCoordinator;
 import nodomain.freeyourgadget.gadgetbridge.devices.generic_hr.GenericHeartRateCoordinator;
 import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
 import nodomain.freeyourgadget.gadgetbridge.impl.GBDeviceCandidate;
+import nodomain.freeyourgadget.gadgetbridge.service.DeviceSupport;
+import nodomain.freeyourgadget.gadgetbridge.service.devices.lifesense.LSBand5Support;
 
 /**
  * Experimental coordinator for the Lifesense LS BAND 5.
@@ -73,5 +75,16 @@ public class LSBand5Coordinator extends GenericHeartRateCoordinator {
     @Override
     public DeviceCoordinator.DeviceKind getDeviceKind(@NonNull final GBDevice device) {
         return DeviceCoordinator.DeviceKind.FITNESS_BAND;
+    }
+
+    @Override
+    public DeviceSupport createDeviceSupport(@NonNull final GBDevice device) {
+        return new LSBand5Support();
+    }
+
+    @Override
+    public boolean supportsHeartRateMeasurement(@NonNull final GBDevice device) {
+        // Not implemented yet: the A5 driver currently only handles the login handshake.
+        return false;
     }
 }
