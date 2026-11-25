@@ -9,6 +9,9 @@ import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
+import java.util.Map;
+import java.util.TimeZone;
+import java.util.TreeMap;
 
 import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventVersionInfo;
 import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5Constants;
@@ -24,23 +27,32 @@ import nodomain.freeyourgadget.gadgetbridge.util.StringUtils;
 /**
  * Experimental support for the Lifesense A5 pedometer protocol (LS BAND 5).
  *
- * The protocol was extracted from the official Lifesense 4.10.1 APK:
- * - service  A500, notify A501, write A502
- * - frames   FE01 <len> <seq> <payload> <crc32>
- * - CRC32    polynomial 0xEDB88320, init 0, no final xor
+ * <p>Protocol facts extracted from Lifesense 4.10.1:</p>
+ * <ul>
+ *     <li>service A500, notify/indicate A501, write A502</li>
+ *     <li>A5 frame: packetSerial(2) length(1) frameSeq(1) command... crc32(4)</li>
+ *     <li>FE01 is the header of the protobuf payload stream, NOT the A5 frame header</li>
+ *     <li>CRC32: polynomial 0xEDB88320, init 0, no final xor</li>
+ * </ul>
  *
- * This class performs the A5 login handshake and logs all raw A501 frames so
- * the protobuf payload can be decoded in a later step.
+ * <p>The band sends a login request on A501 after notifications are enabled.
+ * The phone answers on A502 with: 01 + unix timestamp(4) + timezone hour + 02.
+ * After that the band pushes protobuf measurement data on A501.</p>
  */
 public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     private static final Logger LOG = LoggerFactory.getLogger(LSBand5Support.class);
 
     private final DeviceInfoProfile<LSBand5Support> deviceInfoProfile;
-    private final ByteArrayOutputStream frameBuffer = new ByteArrayOutputStream();
+
     private boolean authSent = false;
+    private String currentSerial;
+    private int currentTotalLength;
+    private int currentFrameCount;
+    private final Map<Integer, byte[]> currentFrames = new TreeMap<>();
 
     public LSBand5Support() {
         super(LOG);
+        LOG.warn("LSBAND5 support constructed");
 
         addSupportedService(LSBand5Constants.UUID_SERVICE_A5);
         addSupportedService(GattService.SERVICE_DEVICE_INFORMATION.uuid);
@@ -53,6 +65,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                     versionCmd.hwVersion = info.getHardwareRevision();
                     versionCmd.fwVersion = info.getFirmwareRevision();
                     handleGBDeviceEvent(versionCmd);
+                    LOG.warn("LSBAND5 version info: hw={} fw={}", info.getHardwareRevision(), info.getFirmwareRevision());
                 }
             }
         };
@@ -68,17 +81,29 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
 
     @Override
     protected TransactionBuilder initializeDevice(final TransactionBuilder builder) {
+        LOG.warn("LSBAND5 initializeDevice start");
         builder.setDeviceState(GBDevice.State.INITIALIZING);
         authSent = false;
+        resetPacketState();
 
         deviceInfoProfile.requestDeviceInfo(builder);
 
         final BluetoothGattCharacteristic notifyCharacteristic =
                 getCharacteristic(LSBand5Constants.UUID_CHAR_A501);
+        final BluetoothGattCharacteristic writeCharacteristic =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
+
+        LOG.warn("LSBAND5 characteristics: A501={} A502={}",
+                notifyCharacteristic != null, writeCharacteristic != null);
+
         if (notifyCharacteristic != null) {
             builder.notify(notifyCharacteristic, true);
+            LOG.warn("LSBAND5 enabled A501 notifications");
         } else {
-            LOG.warn("A501 characteristic not found");
+            LOG.warn("LSBAND5 A501 characteristic not found - no login request can be received");
+        }
+        if (writeCharacteristic == null) {
+            LOG.warn("LSBAND5 A502 characteristic not found - cannot answer login request");
         }
 
         builder.setDeviceState(GBDevice.State.INITIALIZED);
@@ -89,90 +114,172 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     public boolean onCharacteristicChanged(final BluetoothGatt gatt,
                                            final BluetoothGattCharacteristic characteristic,
                                            final byte[] value) {
+        final String hex = StringUtils.bytesToHex(value);
+        LOG.warn("LSBAND5 notify uuid={} bytes={}", characteristic.getUuid(), hex);
+
         if (super.onCharacteristicChanged(gatt, characteristic, value)) {
             return true;
         }
 
-        if (LSBand5Constants.UUID_CHAR_A501.equals(characteristic.getUuid())) {
-            LOG.info("A501 notify: {}", StringUtils.bytesToHex(value));
-            handleA501Frame(value);
+        if (!LSBand5Constants.UUID_CHAR_A501.equals(characteristic.getUuid())) {
+            return false;
+        }
+
+        if (isProtobufFrame(value)) {
+            LOG.warn("LSBAND5 protobuf chunk: {}", hex);
             return true;
         }
-        return false;
-    }
 
-    private void handleA501Frame(final byte[] value) {
-        frameBuffer.write(value, 0, value.length);
-
-        // A5 frames are self-contained notifications: FE01 <len> <seq> <data...>
-        // Log every frame; a protobuf decoder will be added after we confirm the
-        // handshake against a real band.
-        if (value.length >= 4 && value[0] == (byte) 0xFE && value[1] == 0x01) {
-            final int declaredLength = value[2] & 0xff;
-            final int sequence = value[3] & 0xff;
-            final byte[] payload = Arrays.copyOfRange(value, 4, value.length);
-            LOG.info("A5 frame seq={} len={} payload={}", sequence, declaredLength,
-                    StringUtils.bytesToHex(payload));
-
-            if (!authSent && sequence == 1 && payload.length >= 8) {
-                // The first frame is the band's login request. Mirror its packet
-                // serial number and command version, then answer with the auth
-                // response defined by ProtocolCommand.getAuthResponseCommand("01", ...).
-                final byte[] packetSerial = new byte[]{payload[0], payload[1]};
-                final byte[] commandVersion = new byte[]{payload[4], payload[5]};
-                sendAuthResponse(packetSerial, commandVersion);
-                authSent = true;
-            }
+        if (isA5FrameStart(value)) {
+            handleA5FrameStart(value, hex);
+            return true;
         }
+
+        if (currentSerial != null) {
+            handleA5FrameContinuation(value, hex);
+            return true;
+        }
+
+        LOG.warn("LSBAND5 unrecognized A501 payload: {}", hex);
+        return true;
     }
 
-    private void sendAuthResponse(final byte[] packetSerial, final byte[] commandVersion) {
-        final BluetoothGattCharacteristic writeCharacteristic =
-                getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
-        if (writeCharacteristic == null) {
-            LOG.warn("A502 characteristic not found, cannot send auth response");
+    private static boolean isProtobufFrame(final byte[] value) {
+        return value.length >= 4
+                && (value[0] & 0xff) == 0xFE
+                && (value[1] & 0xff) == 0x01;
+    }
+
+    /**
+     * Official detection: the first byte of an A5 packet serial has bit 7 set.
+     * Default push serial is 8000, login serials are typically 8xxx.
+     */
+    private static boolean isA5FrameStart(final byte[] value) {
+        return value.length >= 8 && (value[0] & 0x80) != 0;
+    }
+
+    private void handleA5FrameStart(final byte[] value, final String hex) {
+        final String serial = String.format("%02X%02X", value[0] & 0xff, value[1] & 0xff);
+        final int totalLength = value[2] & 0xff;
+        final int frameSeq = value[3] & 0xff;
+        final int frameCount = calculateFrameCount(totalLength);
+
+        if (frameSeq == 1 || !serial.equals(currentSerial)) {
+            resetPacketState();
+            currentSerial = serial;
+            currentTotalLength = totalLength;
+            currentFrameCount = frameCount;
+        }
+
+        currentFrames.put(frameSeq, Arrays.copyOfRange(value, 4, value.length));
+        LOG.warn("LSBAND5 A5 frame serial={} len={} seq={}/{} raw={}",
+                serial, totalLength, frameSeq, frameCount, hex);
+
+        finishPacketIfComplete(true);
+    }
+
+    private void handleA5FrameContinuation(final byte[] value, final String hex) {
+        final int frameSeq = value[0] & 0xff;
+        currentFrames.put(frameSeq, Arrays.copyOfRange(value, 1, value.length));
+        LOG.warn("LSBAND5 A5 continuation seq={}/{} raw={}",
+                frameSeq, currentFrameCount, hex);
+        finishPacketIfComplete(false);
+    }
+
+    private static int calculateFrameCount(final int totalLength) {
+        if (totalLength <= 16) {
+            return 1;
+        }
+        return ((totalLength - 16) / 19) + 1;
+    }
+
+    private void finishPacketIfComplete(final boolean fromStartFrame) {
+        if (currentSerial == null || currentFrames.isEmpty() || currentFrames.size() < currentFrameCount) {
             return;
         }
 
-        // Payload: "01" + unix timestamp (4 bytes BE) + timezone code (UTC+8 = 0x50) + "02"
+        final ByteArrayOutputStream allFrames = new ByteArrayOutputStream();
+        for (final byte[] frame : currentFrames.values()) {
+            allFrames.write(frame, 0, frame.length);
+        }
+        final byte[] joined = allFrames.toByteArray();
+
+        // "length" counts 4 header bytes + content + 4 CRC bytes, so the
+        // decoded content is length - 4 bytes and the CRC is the following 4.
+        final int contentLength = Math.max(0, currentTotalLength - 4);
+        if (joined.length < contentLength + 4) {
+            LOG.warn("LSBAND5 incomplete packet data: joined={} expected>={}",
+                    joined.length, contentLength + 4);
+            resetPacketState();
+            return;
+        }
+
+        final byte[] content = Arrays.copyOf(joined, contentLength);
+        final byte[] crc = Arrays.copyOfRange(joined, contentLength, contentLength + 4);
+        final byte[] packetSerial = parseHexBytes(currentSerial);
+
+        LOG.warn("LSBAND5 packet complete serial={} cmd={} crc={} content={}",
+                currentSerial,
+                content.length > 0 ? String.format("%02X", content[0] & 0xff) : "(empty)",
+                StringUtils.bytesToHex(crc),
+                StringUtils.bytesToHex(content));
+
+        if (fromStartFrame && !authSent) {
+            sendAuthResponse(packetSerial);
+            authSent = true;
+        }
+
+        resetPacketState();
+    }
+
+    private void sendAuthResponse(final byte[] packetSerial) {
+        final BluetoothGattCharacteristic writeCharacteristic =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
+        if (writeCharacteristic == null) {
+            LOG.warn("LSBAND5 A502 characteristic not found, cannot send auth response");
+            return;
+        }
+
+        final byte[] command = buildAuthCommand();
+        final byte[] frame = encodeA5Frame(packetSerial, command);
+        LOG.warn("LSBAND5 sending auth response: {}", StringUtils.bytesToHex(frame));
+
+        try {
+            final TransactionBuilder builder = performInitialized("LSBAND5 A5 auth response");
+            builder.write(writeCharacteristic, frame);
+        } catch (final java.io.IOException e) {
+            LOG.error("LSBAND5 failed to send A5 auth response", e);
+        }
+    }
+
+    /** 01 + unix timestamp (4 bytes BE) + timezone hour + 02. */
+    private static byte[] buildAuthCommand() {
         final long timestampSeconds = System.currentTimeMillis() / 1000L;
+        final int timezoneHour = TimeZone.getDefault().getRawOffset() / (60 * 60 * 1000);
+
         final ByteArrayOutputStream payload = new ByteArrayOutputStream();
         payload.write(0x01);
         payload.write((int) (timestampSeconds >>> 24) & 0xff);
         payload.write((int) (timestampSeconds >>> 16) & 0xff);
         payload.write((int) (timestampSeconds >>> 8) & 0xff);
         payload.write((int) timestampSeconds & 0xff);
-        payload.write(0x50); // UTC+8, (8*60)/15 + 48 = 0x50
+        payload.write(timezoneHour & 0xff);
         payload.write(0x02);
-
-        final byte[] command = payload.toByteArray();
-        final byte[] frame = encodeFrame(command, packetSerial, commandVersion);
-        LOG.info("Sending A5 auth response: {}", StringUtils.bytesToHex(frame));
-
-        try {
-            final TransactionBuilder builder = performInitialized("A5 auth response");
-            builder.write(writeCharacteristic, frame);
-        } catch (final java.io.IOException e) {
-            LOG.error("Failed to send A5 auth response", e);
-        }
+        return payload.toByteArray();
     }
 
-    /** Encodes a single FE01 frame with the Lifesense non-standard CRC32. */
-    private byte[] encodeFrame(final byte[] command, final byte[] packetSerial, final byte[] commandVersion) {
-        final ByteArrayOutputStream body = new ByteArrayOutputStream();
-        body.write(packetSerial, 0, packetSerial.length);
-        body.write(commandVersion, 0, commandVersion.length);
-        body.write(command, 0, command.length);
-
-        final byte[] bodyBytes = body.toByteArray();
-        final long crc = crc32(bodyBytes);
-
+    /**
+     * Frame used by official encodePackage(serial, command, null):
+     * serial(2) length(1) frameSeq(1) command crc32(command).
+     * The length field is command.length + 4.
+     */
+    private static byte[] encodeA5Frame(final byte[] packetSerial, final byte[] command) {
+        final long crc = crc32(command);
         final ByteArrayOutputStream frame = new ByteArrayOutputStream();
-        frame.write(0xFE);
+        frame.write(packetSerial, 0, packetSerial.length);
+        frame.write(command.length + 4);
         frame.write(0x01);
-        frame.write(bodyBytes.length + 4);
-        frame.write(0x01); // first/only frame
-        frame.write(bodyBytes, 0, bodyBytes.length);
+        frame.write(command, 0, command.length);
         frame.write((int) (crc >>> 24) & 0xff);
         frame.write((int) (crc >>> 16) & 0xff);
         frame.write((int) (crc >>> 8) & 0xff);
@@ -180,7 +287,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         return frame.toByteArray();
     }
 
-    /** CRC32 with init=0, polynomial 0xEDB88320, no final xor (as used by Lifesense). */
+    /** CRC32 with init=0, polynomial 0xEDB88320, no final xor. */
     private static long crc32(final byte[] data) {
         final long[] table = new long[256];
         for (int i = 0; i < 256; i++) {
@@ -192,8 +299,23 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
         long crc = 0;
         for (final byte b : data) {
-            crc = (crc >>> 8) ^ table[(int) (((crc ^ b) & 0xff))];
+            crc = (crc >>> 8) ^ table[(int) ((crc ^ b) & 0xff)];
         }
         return crc;
+    }
+
+    private static byte[] parseHexBytes(final String hex) {
+        final byte[] result = new byte[hex.length() / 2];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return result;
+    }
+
+    private void resetPacketState() {
+        currentSerial = null;
+        currentTotalLength = 0;
+        currentFrameCount = 0;
+        currentFrames.clear();
     }
 }

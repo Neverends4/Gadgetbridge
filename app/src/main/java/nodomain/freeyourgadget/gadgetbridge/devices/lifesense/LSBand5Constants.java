@@ -11,8 +11,8 @@ public final class LSBand5Constants {
     /** Write channel used by the phone to send commands. */
     public static final UUID UUID_CHAR_A502 = UUID.fromString("0000a502-0000-1000-8000-00805f9b34fb");
 
-    /** FE01 frame header used by the A5 protocol. */
-    public static final byte[] FRAME_HEADER = new byte[]{(byte) 0xFE, 0x01};
+    /** FE01 is the protobuf payload header, not the A5 frame header. */
+    public static final byte[] PROTOBUF_HEADER = new byte[]{(byte) 0xFE, 0x01};
 
     private LSBand5Constants() {
     }

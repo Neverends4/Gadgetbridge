@@ -38,10 +38,9 @@ import nodomain.freeyourgadget.gadgetbridge.service.devices.lifesense.LSBand5Sup
  *     <li>Heart Rate Service (0x180D) for live heart rate samples</li>
  * </ul>
  *
- * <p>The proprietary FEE0 service exposed by this band is intentionally NOT
- * claimed here: its command set has not been reverse engineered yet, so no
- * step / sleep history can be fetched. Use Gadgetbridge's generic GATT client
- * device type or an HCI snoop capture to document the protocol first.</p>
+ * <p>The proprietary A500/A501/A502 service is handled by LSBand5Support,
+ * which performs the A5 login handshake and logs the pushed protobuf payloads.
+ * Protobuf step/sleep decoding is not implemented yet.</p>
  */
 public class LSBand5Coordinator extends GenericHeartRateCoordinator {
     private static final Pattern DEVICE_NAME = Pattern.compile("(?i)^LS[ _-]?BAND\\s*5.*");
