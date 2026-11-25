@@ -149,8 +149,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         final byte[] frame = encodeFrame(command, packetSerial, commandVersion);
         LOG.info("Sending A5 auth response: {}", StringUtils.bytesToHex(frame));
 
-        final TransactionBuilder builder = performInitialized("A5 auth response");
-        builder.write(writeCharacteristic, frame);
+        try {
+            final TransactionBuilder builder = performInitialized("A5 auth response");
+            builder.write(writeCharacteristic, frame);
+        } catch (final java.io.IOException e) {
+            LOG.error("Failed to send A5 auth response", e);
+        }
     }
 
     /** Encodes a single FE01 frame with the Lifesense non-standard CRC32. */
