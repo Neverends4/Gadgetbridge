@@ -256,7 +256,108 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 StringUtils.bytesToHex(crc),
                 StringUtils.bytesToHex(payload));
 
+        respondToPacket(parseHexBytes(currentSerial), payload, currentCommandVersion);
+
         resetPacketState();
+    }
+
+    /**
+     * Official PedometerWorker.analyzeDataPacket():
+     * - command 0x50 (PEDOMETER_DEVIE_INFO): reply with the 28-byte user info record.
+     * - any other command (except the login request FE): reply with a 2-byte
+     *   normal ACK (getNormalResponsePackage("01", cmd) = cmd + 0x01).
+     */
+    private void respondToPacket(final byte[] packetSerial, final byte[] payload, final byte[] commandVersion) {
+        if (payload.length == 0) {
+            return;
+        }
+        final int cmd = payload[0] & 0xff;
+        if (cmd == 0xFE) {
+            return; // login request, already answered
+        }
+        if (cmd == 0x50) {
+            sendUserInfoResponse(packetSerial, commandVersion);
+        } else {
+            sendNormalAck(packetSerial, (byte) cmd, commandVersion);
+        }
+    }
+
+    private void sendUserInfoResponse(final byte[] packetSerial, final byte[] commandVersion) {
+        final BluetoothGattCharacteristic writeCharacteristic =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
+        if (writeCharacteristic == null) {
+            LOG.warn("LSBAND5 A502 missing, cannot send user info response");
+            return;
+        }
+        final byte[] userInfo = buildUserInfoCommand();
+        final byte[] frame = encodeA5Frame(packetSerial, userInfo, commandVersion);
+        LOG.warn("LSBAND5 sending user info response: {}", StringUtils.bytesToHex(frame));
+        writeA502(writeCharacteristic, frame);
+    }
+
+    private void sendNormalAck(final byte[] packetSerial, final byte cmd, final byte[] commandVersion) {
+        final BluetoothGattCharacteristic writeCharacteristic =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
+        if (writeCharacteristic == null) {
+            return;
+        }
+        final byte[] ack = new byte[]{cmd, 0x01};
+        final byte[] frame = encodeA5Frame(packetSerial, ack, commandVersion);
+        LOG.warn("LSBAND5 sending normal ack cmd={}: {}", String.format("%02X", cmd & 0xff),
+                StringUtils.bytesToHex(frame));
+        writeA502(writeCharacteristic, frame);
+    }
+
+    private void writeA502(final BluetoothGattCharacteristic writeCharacteristic, final byte[] frame) {
+        final TransactionBuilder builder = createTransactionBuilder("LSBAND5 A5 response");
+        builder.write(writeCharacteristic, frame);
+        builder.queue();
+    }
+
+    /**
+     * Official getPedometerUserInfoByte(getDefaultPedometerUserInfo()): 28 bytes.
+     * [0]=0x50, [1..4]=unix ts, [5..8]=weight 70.0f (0x428C0000 BE),
+     * [9..12]=height 1.75f (0x3FC00000 BE), [13]=target STEP(1),
+     * [14..17]=weekly step target 100000 (0x000186A0 BE), [18..21]=0 (clearData=0),
+     * [22]=0, [23]=heart rate detect enabled(1), [24..27]=detect disable window 08:00-22:00.
+     */
+    private static byte[] buildUserInfoCommand() {
+        final long timestampSeconds = System.currentTimeMillis() / 1000L;
+
+        final ByteArrayOutputStream payload = new ByteArrayOutputStream(28);
+        payload.write(0x50);
+        payload.write((int) (timestampSeconds >>> 24) & 0xff);
+        payload.write((int) (timestampSeconds >>> 16) & 0xff);
+        payload.write((int) (timestampSeconds >>> 8) & 0xff);
+        payload.write((int) timestampSeconds & 0xff);
+        // weight 70.0f, IEEE-754 big endian
+        payload.write(0x42);
+        payload.write(0x8C);
+        payload.write(0x00);
+        payload.write(0x00);
+        // height 1.75f, IEEE-754 big endian
+        payload.write(0x3F);
+        payload.write(0xC0);
+        payload.write(0x00);
+        payload.write(0x00);
+        // target state STEP
+        payload.write(0x01);
+        // weekly step target 100000
+        payload.write(0x00);
+        payload.write(0x01);
+        payload.write(0x86);
+        payload.write(0xA0);
+        payload.write(0x00);
+        payload.write(0x00);
+        payload.write(0x00);
+        payload.write(0x00); // clearData = 0
+        payload.write(0x00);
+        payload.write(0x01); // heart rate detection enabled
+        payload.write(0x08); // disable start 08:00
+        payload.write(0x00);
+        payload.write(0x16); // disable end 22:00
+        payload.write(0x00);
+        return payload.toByteArray();
     }
 
     private void sendAuthResponse(final byte[] packetSerial, final byte[] commandVersion) {
