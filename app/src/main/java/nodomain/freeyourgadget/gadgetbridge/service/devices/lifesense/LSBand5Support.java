@@ -190,7 +190,10 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         if (totalLength <= 16) {
             return 1;
         }
-        return ((totalLength - 16) / 19) + 1;
+        // Official parser uses Math.ceil((length - 16) / 19.0) + 1.
+        // Integer division here would treat a 22-byte login packet as 1 frame
+        // and discard its continuation frame.
+        return (int) Math.ceil((totalLength - 16) / 19.0) + 1;
     }
 
     private void finishPacketIfComplete(final boolean fromStartFrame) {
@@ -208,9 +211,8 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         // decoded content is length - 4 bytes and the CRC is the following 4.
         final int contentLength = Math.max(0, currentTotalLength - 4);
         if (joined.length < contentLength + 4) {
-            LOG.warn("LSBAND5 incomplete packet data: joined={} expected>={}",
+            LOG.warn("LSBAND5 incomplete packet data, waiting for more frames: joined={} expected>={}",
                     joined.length, contentLength + 4);
-            resetPacketState();
             return;
         }
 
