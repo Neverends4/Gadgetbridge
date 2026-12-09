@@ -14,9 +14,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
+import nodomain.freeyourgadget.gadgetbridge.GBApplication;
+import nodomain.freeyourgadget.gadgetbridge.database.DBHandler;
+import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
 import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventVersionInfo;
 import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5Constants;
+import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5SampleProvider;
+import nodomain.freeyourgadget.gadgetbridge.entities.DaoSession;
+import nodomain.freeyourgadget.gadgetbridge.entities.Device;
+import nodomain.freeyourgadget.gadgetbridge.entities.LSBand5ActivitySample;
+import nodomain.freeyourgadget.gadgetbridge.entities.User;
 import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
+import nodomain.freeyourgadget.gadgetbridge.model.ActivityKind;
+import nodomain.freeyourgadget.gadgetbridge.model.ActivitySample;
 import nodomain.freeyourgadget.gadgetbridge.service.btle.AbstractBTLESingleDeviceSupport;
 import nodomain.freeyourgadget.gadgetbridge.service.btle.GattService;
 import nodomain.freeyourgadget.gadgetbridge.service.btle.TransactionBuilder;
@@ -266,8 +276,10 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     /**
      * Official PedometerWorker.analyzeDataPacket():
      * - command 0x50 (PEDOMETER_DEVIE_INFO): reply with the 28-byte user info record.
-     * - any other command (except the login request FE): reply with a 2-byte
-     *   normal ACK (getNormalResponsePackage("01", cmd) = cmd + 0x01).
+     * - 0x51 (daily summary) / 0x57 (per-hour measurement): the measurement payload
+     *   uses the "pedometerMeasurementPerTime" pattern; 0x57 records are stored as
+     *   activity samples. Both get the normal ACK.
+     * - any other command: reply with a 2-byte normal ACK (getNormalResponsePackage("01", cmd) = cmd + 0x01).
      */
     private void respondToPacket(final byte[] packetSerial, final byte[] payload, final byte[] commandVersion) {
         if (payload.length == 0) {
@@ -279,9 +291,152 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
         if (cmd == 0x50) {
             sendUserInfoResponse(packetSerial, commandVersion);
+        } else if (cmd == 0x51) {
+            LOG.warn("LSBAND5 daily summary data ({} records), ack only",
+                    countMeasurementRecords(payload));
+            sendNormalAck(packetSerial, (byte) cmd, commandVersion);
+        } else if (cmd == 0x57) {
+            storeMeasurementSamples(payload);
+            sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else {
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         }
+    }
+
+    private static int countMeasurementRecords(final byte[] payload) {
+        final int dataLen = payload.length - 1; // minus command byte
+        return dataLen / 19;
+    }
+
+    /**
+     * Parse the "pedometerMeasurementPerTime" records used by commands 0x51/0x57.
+     * Each record is 19 bytes:
+     *   steps(3 BE) utc(4 BE) exAmount(2 sfloat) calories(4 float)
+     *   exerciseTime(2 BE) distance(2 BE, meters) status(1) batteryVoltage(1, v = b/100 + 1.6)
+     * SFloat: first nibble is the exponent (signed), remaining 3 hex digits the mantissa.
+     * LFloat(calories): first byte (signed) is the exponent, remaining 3 bytes the mantissa.
+     */
+    private void storeMeasurementSamples(final byte[] payload) {
+        final int recordCount = countMeasurementRecords(payload);
+        final List<LSBand5ActivitySample> samples = new ArrayList<>();
+        for (int i = 0; i < recordCount; i++) {
+            final int o = 1 + i * 19; // skip command byte
+            if (o + 19 > payload.length) {
+                break;
+            }
+            final int steps = u24be(payload, o);
+            final long utcSeconds = u32be(payload, o + 3) & 0xffffffffL;
+            final float exAmount = sFloat(payload, o + 7);
+            final float calories = lFloat(payload, o + 9);
+            final int exerciseTime = u16be(payload, o + 13);
+            final int distanceMeters = u16be(payload, o + 15);
+            final int status = payload[o + 17] & 0xff;
+            final int sleepStatus = (status & 0x18) >>> 3;
+            final float voltage = (payload[o + 18] & 0xff) / 100.0f + 1.6f;
+
+            if (steps == 0 && distanceMeters == 0 && calories <= 0f) {
+                continue; // empty hour
+            }
+
+            LOG.warn("LSBAND5 measurement utc={} steps={} kcal={} dist={}m exercise={}min sleep={} v={}V",
+                    utcSeconds, steps, String.format("%.1f", calories), distanceMeters,
+                    exerciseTime, sleepStatus, String.format("%.2f", voltage));
+
+            final LSBand5ActivitySample sample = new LSBand5ActivitySample();
+            sample.setTimestamp((int) utcSeconds);
+            sample.setSteps(steps);
+            sample.setDistanceCm(distanceMeters * 100); // protocol distance is meters
+            sample.setActiveCalories((int) (calories * 1000f)); // provider expects calories, not kcal
+            sample.setRawKind(ActivityKind.ACTIVITY.getCode());
+            sample.setRawIntensity(steps);
+            sample.setHeartRate(ActivitySample.NOT_MEASURED);
+            samples.add(sample);
+        }
+        if (samples.isEmpty()) {
+            return;
+        }
+        persistSamples(samples);
+    }
+
+    private long lastStoredUtcSeconds = Long.MIN_VALUE;
+    private boolean lastStoredLoaded = false;
+
+    private void persistSamples(final List<LSBand5ActivitySample> samples) {
+        // The band re-pushes its whole history on every connection, so keep only
+        // records newer than what is already stored.
+        if (!lastStoredLoaded) {
+            try (DBHandler db = GBApplication.acquireDB()) {
+                final LSBand5SampleProvider p = new LSBand5SampleProvider(getDevice(), db.getDaoSession());
+                final java.util.List<LSBand5ActivitySample> existing =
+                        p.getAllActivitySamples(0, Integer.MAX_VALUE);
+                if (!existing.isEmpty()) {
+                    lastStoredUtcSeconds = existing.get(existing.size() - 1).getTimestamp();
+                }
+            } catch (final Exception e) {
+                LOG.warn("LSBAND5 could not load stored samples for dedup", e);
+            }
+            lastStoredLoaded = true;
+            LOG.warn("LSBAND5 dedup baseline: {}", lastStoredUtcSeconds);
+        }
+        final List<LSBand5ActivitySample> fresh = new ArrayList<>();
+        for (final LSBand5ActivitySample s : samples) {
+            if (s.getTimestamp() > lastStoredUtcSeconds) {
+                fresh.add(s);
+            }
+        }
+        if (fresh.isEmpty()) {
+            LOG.warn("LSBAND5 all {} samples already stored, skipping", samples.size());
+            return;
+        }
+        try (DBHandler db = GBApplication.acquireDB()) {
+            final DaoSession session = db.getDaoSession();
+            final LSBand5SampleProvider provider =
+                    new LSBand5SampleProvider(getDevice(), session);
+            final Device device = DBHelper.getDevice(getDevice(), session);
+            final User user = DBHelper.getUser(session);
+            for (final LSBand5ActivitySample sample : fresh) {
+                sample.setDeviceId(device.getId());
+                sample.setUserId(user.getId());
+                sample.setProvider(provider);
+            }
+            provider.addGBActivitySamples(fresh.toArray(new LSBand5ActivitySample[0]));
+            lastStoredUtcSeconds = Math.max(lastStoredUtcSeconds,
+                    fresh.get(fresh.size() - 1).getTimestamp());
+            LOG.warn("LSBAND5 stored {} new activity samples", fresh.size());
+        } catch (final Exception e) {
+            LOG.error("LSBAND5 failed to store activity samples", e);
+        }
+    }
+
+    private static int u24be(final byte[] b, final int o) {
+        return ((b[o] & 0xff) << 16) | ((b[o + 1] & 0xff) << 8) | (b[o + 2] & 0xff);
+    }
+
+    private static int u16be(final byte[] b, final int o) {
+        return ((b[o] & 0xff) << 8) | (b[o + 1] & 0xff);
+    }
+
+    private static long u32be(final byte[] b, final int o) {
+        return ((long) (b[o] & 0xff) << 24) | ((long) (b[o + 1] & 0xff) << 16)
+                | ((long) (b[o + 2] & 0xff) << 8) | (b[o + 3] & 0xff);
+    }
+
+    /** Official toSFloat: first nibble = signed exponent, remaining 3 hex digits = mantissa. */
+    private static float sFloat(final byte[] b, final int o) {
+        final int raw = ((b[o] & 0xff) << 8) | (b[o + 1] & 0xff);
+        int exponent = (raw >>> 12) & 0xf;
+        if (exponent > 7) {
+            exponent -= 16;
+        }
+        final int mantissa = raw & 0x0fff;
+        return (float) (mantissa * Math.pow(10.0, exponent));
+    }
+
+    /** Official toFloat: first byte (signed) = exponent, remaining 3 bytes = mantissa. */
+    private static float lFloat(final byte[] b, final int o) {
+        int exponent = b[o]; // signed byte
+        final int mantissa = u24be(b, o + 1);
+        return (float) (mantissa * Math.pow(10.0, exponent));
     }
 
     private void sendUserInfoResponse(final byte[] packetSerial, final byte[] commandVersion) {
