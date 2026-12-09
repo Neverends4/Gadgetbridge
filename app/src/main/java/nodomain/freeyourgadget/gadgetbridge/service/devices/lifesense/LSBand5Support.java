@@ -325,7 +325,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
         LOG.warn("LSBAND5 status push battery={}%", batteryPercent);
         final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
-        batteryEvent.setLevel(batteryPercent);
+        batteryEvent.level = batteryPercent;
         handleGBDeviceEvent(batteryEvent);
     }
 
