@@ -104,6 +104,15 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         } else {
             LOG.warn("LSBAND5 A501 characteristic not found - no login request can be received");
         }
+        // The official app enables notifications on A501, A502 AND A503 of the
+        // A5 service (BluetoothGattHandler enable list + PedometerPairWorker
+        // case 10). Data pushes may arrive on A503, so subscribe to it too.
+        final BluetoothGattCharacteristic notifyA503 =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A503);
+        if (notifyA503 != null) {
+            builder.notify(notifyA503, true);
+            LOG.warn("LSBAND5 enabled A503 notifications");
+        }
         if (writeCharacteristic == null) {
             LOG.warn("LSBAND5 A502 characteristic not found - cannot answer login request");
         }
@@ -123,7 +132,9 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return true;
         }
 
-        if (!LSBand5Constants.UUID_CHAR_A501.equals(characteristic.getUuid())) {
+        // Both A501 (indicate) and A503 (notify) carry band->phone frames.
+        if (!LSBand5Constants.UUID_CHAR_A501.equals(characteristic.getUuid())
+                && !LSBand5Constants.UUID_CHAR_A503.equals(characteristic.getUuid())) {
             return false;
         }
 
@@ -142,7 +153,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return true;
         }
 
-        LOG.warn("LSBAND5 unrecognized A501 payload: {}", hex);
+        LOG.warn("LSBAND5 unrecognized A501/A503 payload: {}", hex);
         return true;
     }
 
