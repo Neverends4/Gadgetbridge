@@ -8,7 +8,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -290,9 +292,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return;
         }
         final byte[] userInfo = buildUserInfoCommand();
-        final byte[] frame = encodeA5Frame(packetSerial, userInfo, commandVersion);
-        LOG.warn("LSBAND5 sending user info response: {}", StringUtils.bytesToHex(frame));
-        writeA502(writeCharacteristic, frame);
+        writeA502(writeCharacteristic, packetSerial, userInfo, commandVersion, "user info response");
     }
 
     private void sendNormalAck(final byte[] packetSerial, final byte cmd, final byte[] commandVersion) {
@@ -302,15 +302,22 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return;
         }
         final byte[] ack = new byte[]{cmd, 0x01};
-        final byte[] frame = encodeA5Frame(packetSerial, ack, commandVersion);
-        LOG.warn("LSBAND5 sending normal ack cmd={}: {}", String.format("%02X", cmd & 0xff),
-                StringUtils.bytesToHex(frame));
-        writeA502(writeCharacteristic, frame);
+        LOG.warn("LSBAND5 sending normal ack cmd={}", String.format("%02X", cmd & 0xff));
+        writeA502(writeCharacteristic, packetSerial, ack, commandVersion, "normal ack");
     }
 
-    private void writeA502(final BluetoothGattCharacteristic writeCharacteristic, final byte[] frame) {
+    private void writeA502(final BluetoothGattCharacteristic writeCharacteristic,
+                           final byte[] packetSerial,
+                           final byte[] command,
+                           final byte[] commandVersion,
+                           final String what) {
+        final List<byte[]> frames = encodeA5Frames(packetSerial, command, commandVersion);
         final TransactionBuilder builder = createTransactionBuilder("LSBAND5 A5 response");
-        builder.write(writeCharacteristic, frame);
+        for (final byte[] frame : frames) {
+            LOG.warn("LSBAND5 sending {}: frame {} {}", what,
+                    frames.size() > 1 ? "(multi)" : "", StringUtils.bytesToHex(frame));
+            builder.write(writeCharacteristic, frame);
+        }
         builder.queue();
     }
 
@@ -369,18 +376,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
 
         final byte[] command = buildAuthCommand(commandVersion != null);
-        final byte[] frame = encodeA5Frame(packetSerial, command, commandVersion);
-        LOG.warn("LSBAND5 sending auth response: {}", StringUtils.bytesToHex(frame));
-
-        // IMPORTANT: do NOT use performInitialized() here. The login request is
-        // delivered from onCharacteristicChanged while initializeDevice() is
-        // still running (state INITIALIZING). performInitialized() would then
-        // enqueue a CheckInitializedAction; by the time it executes the device
-        // is already INITIALIZED, so the action aborts and cancels this write.
-        // That is why the band never received the auth frame and kept retrying
-        // login every 7s until it disconnected. Use a plain transaction instead.
+        final List<byte[]> frames = encodeA5Frames(packetSerial, command, commandVersion);
         final TransactionBuilder builder = createTransactionBuilder("LSBAND5 A5 auth response");
-        builder.write(writeCharacteristic, frame);
+        for (final byte[] frame : frames) {
+            LOG.warn("LSBAND5 sending auth response: {}", StringUtils.bytesToHex(frame));
+            builder.write(writeCharacteristic, frame);
+        }
         builder.queue();
         LOG.warn("LSBAND5 auth response queued to A502");
     }
@@ -406,15 +407,21 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     }
 
     /**
-     * Official encodePackage(serial, command, commandVersion):
-     * serial(2) length(1) frameSeq(1) [commandVersion] command crc32([commandVersion]+command).
-     * The length field is (commandVersion.length + command.length) + 4.
+     * Official encodePackage(serial, command, commandVersion) with multi-frame
+     * splitting, required because Android BLE writes are limited to 20 payload
+     * bytes (MTU 23 - 3). A 38-byte single-frame user info response gets
+     * truncated at 21 bytes and the band rejects the CRC.
+     *
+     * <p>Official logic: body = [commandVersion] + command; data = body + crc32(body);
+     * totalLength = data.length; frame count = 1 if totalLength &le; 16,
+     * otherwise ceil((totalLength - 16) / 19) + 1.
+     * Frame 1 = serial(2) + totalLength(1) + seq(1) + data[0:16];
+     * frames 2..n = seq(1) + next 19 data bytes each.</p>
      */
-    private static byte[] encodeA5Frame(final byte[] packetSerial,
-                                        final byte[] command,
-                                        final byte[] commandVersion) {
+    private static List<byte[]> encodeA5Frames(final byte[] packetSerial,
+                                               final byte[] command,
+                                               final byte[] commandVersion) {
         final ByteArrayOutputStream body = new ByteArrayOutputStream();
-        final int versionLength = commandVersion == null ? 0 : commandVersion.length;
         if (commandVersion != null) {
             body.write(commandVersion, 0, commandVersion.length);
         }
@@ -422,16 +429,35 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         final byte[] bodyBytes = body.toByteArray();
         final long crc = crc32(bodyBytes);
 
-        final ByteArrayOutputStream frame = new ByteArrayOutputStream();
-        frame.write(packetSerial, 0, packetSerial.length);
-        frame.write(bodyBytes.length + 4);
-        frame.write(0x01);
-        frame.write(bodyBytes, 0, bodyBytes.length);
-        frame.write((int) (crc >>> 24) & 0xff);
-        frame.write((int) (crc >>> 16) & 0xff);
-        frame.write((int) (crc >>> 8) & 0xff);
-        frame.write((int) crc & 0xff);
-        return frame.toByteArray();
+        // data = body + crc32
+        final byte[] data = new byte[bodyBytes.length + 4];
+        System.arraycopy(bodyBytes, 0, data, 0, bodyBytes.length);
+        data[bodyBytes.length] = (byte) (crc >>> 24);
+        data[bodyBytes.length + 1] = (byte) (crc >>> 16);
+        data[bodyBytes.length + 2] = (byte) (crc >>> 8);
+        data[bodyBytes.length + 3] = (byte) crc;
+
+        final int totalLength = data.length;
+        final int frameCount = totalLength <= 16
+                ? 1
+                : (int) Math.ceil((totalLength - 16) / 19.0) + 1;
+
+        final List<byte[]> frames = new ArrayList<>(frameCount);
+        int offset = 0;
+        for (int seq = 1; seq <= frameCount; seq++) {
+            final ByteArrayOutputStream frame = new ByteArrayOutputStream();
+            if (seq == 1) {
+                frame.write(packetSerial, 0, packetSerial.length);
+                frame.write(totalLength);
+            }
+            frame.write(seq);
+            final int chunk = seq == 1 ? 16 : 19;
+            final int end = Math.min(offset + chunk, data.length);
+            frame.write(data, offset, end - offset);
+            offset = end;
+            frames.add(frame.toByteArray());
+        }
+        return frames;
     }
 
     /** CRC32 with init=0, polynomial 0xEDB88320, no final xor. */
