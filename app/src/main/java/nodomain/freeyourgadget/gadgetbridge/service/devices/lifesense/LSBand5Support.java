@@ -99,6 +99,11 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         builder.setDeviceState(GBDevice.State.INITIALIZING);
         authSent = false;
         resetPacketState();
+        // Re-baseline the realtime activity totals for this session.
+        baseTotalSteps = null;
+        baseTotalKcal = null;
+        baseTotalDistMeters = null;
+        lastStoredLoaded = false;
 
         deviceInfoProfile.requestDeviceInfo(builder);
 
@@ -276,9 +281,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     /**
      * Official PedometerWorker.analyzeDataPacket():
      * - command 0x50 (PEDOMETER_DEVIE_INFO): reply with the 28-byte user info record.
-     * - 0x51 (daily summary) / 0x57 (per-hour measurement): the measurement payload
-     *   uses the "pedometerMeasurementPerTime" pattern; 0x57 records are stored as
-     *   activity samples. Both get the normal ACK.
+     * - 0x51: real-time activity push (every ~20s while values change) carrying the
+     *   DAY CUMULATIVE totals. They are differenced into per-interval increments
+     *   and stored, so the charts show data without waiting for the hourly archive.
+     * - 0x57: hourly archive record — but its values are also DAY CUMULATIVE
+     *   (verified against the band screen), so storing them directly would corrupt
+     *   the charts. ACK only; the 0x51 stream already covers the same window.
      * - any other command: reply with a 2-byte normal ACK (getNormalResponsePackage("01", cmd) = cmd + 0x01).
      */
     private void respondToPacket(final byte[] packetSerial, final byte[] payload, final byte[] commandVersion) {
@@ -292,31 +300,25 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         if (cmd == 0x50) {
             sendUserInfoResponse(packetSerial, commandVersion);
         } else if (cmd == 0x51) {
-            LOG.warn("LSBAND5 daily summary data ({} records), ack only",
-                    countMeasurementRecords(payload));
-            sendNormalAck(packetSerial, (byte) cmd, commandVersion);
-        } else if (cmd == 0x57) {
-            storeMeasurementSamples(payload);
+            handleRealtimeActivity(payload);
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else {
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         }
     }
 
-    private static int countMeasurementRecords(final byte[] payload) {
-        final int dataLen = payload.length - 1; // minus command byte
-        return dataLen / 19;
-    }
+    // Cumulative-totals baseline for the 0x51 realtime stream. The first record
+    // of a session only establishes the baseline; increments are derived from it.
+    private Long baseTotalSteps;
+    private Float baseTotalKcal;
+    private Integer baseTotalDistMeters;
 
     /**
-     * Parse the "pedometerMeasurementPerTime" records used by commands 0x51/0x57.
-     * Each record is 19 bytes:
-     *   steps(3 BE) utc(4 BE) exAmount(2 sfloat) calories(4 float)
-     *   exerciseTime(2 BE) distance(2 BE, meters) status(1) batteryVoltage(1, v = b/100 + 1.6)
-     * SFloat: first nibble is the exponent (signed), remaining 3 hex digits the mantissa.
-     * LFloat(calories): first byte (signed) is the exponent, remaining 3 bytes the mantissa.
+     * 0x51 realtime records use the same 19-byte "pedometerMeasurementPerTime"
+     * layout, but the values are running day totals. Difference them into
+     * per-interval samples so the charts show actual movement.
      */
-    private void storeMeasurementSamples(final byte[] payload) {
+    private void handleRealtimeActivity(final byte[] payload) {
         final int recordCount = countMeasurementRecords(payload);
         final List<LSBand5ActivitySample> samples = new ArrayList<>();
         for (int i = 0; i < recordCount; i++) {
@@ -324,31 +326,51 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             if (o + 19 > payload.length) {
                 break;
             }
-            final int steps = u24be(payload, o);
+            final int totalSteps = u24be(payload, o);
             final long utcSeconds = u32be(payload, o + 3) & 0xffffffffL;
-            final float exAmount = sFloat(payload, o + 7);
-            final float calories = lFloat(payload, o + 9);
-            final int exerciseTime = u16be(payload, o + 13);
-            final int distanceMeters = u16be(payload, o + 15);
-            final int status = payload[o + 17] & 0xff;
-            final int sleepStatus = (status & 0x18) >>> 3;
-            final float voltage = (payload[o + 18] & 0xff) / 100.0f + 1.6f;
+            final float totalKcal = lFloat(payload, o + 9);
+            final int totalDistMeters = u16be(payload, o + 15);
 
-            if (steps == 0 && distanceMeters == 0 && calories <= 0f) {
-                continue; // empty hour
+            LOG.warn("LSBAND5 realtime activity utc={} totalSteps={} totalKcal={} totalDist={}m",
+                    utcSeconds, totalSteps, String.format("%.1f", totalKcal), totalDistMeters);
+
+            if (baseTotalSteps == null || baseTotalKcal == null || baseTotalDistMeters == null) {
+                // First record of a session: establish baseline, store nothing.
+                baseTotalSteps = (long) totalSteps;
+                baseTotalKcal = totalKcal;
+                baseTotalDistMeters = totalDistMeters;
+                LOG.warn("LSBAND5 realtime baseline set: steps={} kcal={} dist={}",
+                        totalSteps, String.format("%.1f", totalKcal), totalDistMeters);
+                continue;
             }
 
-            LOG.warn("LSBAND5 measurement utc={} steps={} kcal={} dist={}m exercise={}min sleep={} v={}V",
-                    utcSeconds, steps, String.format("%.1f", calories), distanceMeters,
-                    exerciseTime, sleepStatus, String.format("%.2f", voltage));
+            final int deltaSteps = (int) (totalSteps - baseTotalSteps);
+            final int deltaKcal = Math.round((totalKcal - baseTotalKcal) * 1000f);
+            final int deltaDistM = totalDistMeters - baseTotalDistMeters;
+
+            if (deltaSteps < 0 || deltaKcal < 0 || deltaDistM < 0) {
+                // day rollover or band reset: re-baseline and drop
+                LOG.warn("LSBAND5 realtime counter reset detected, re-baselining");
+                baseTotalSteps = (long) totalSteps;
+                baseTotalKcal = totalKcal;
+                baseTotalDistMeters = totalDistMeters;
+                continue;
+            }
+            if (deltaSteps == 0 && deltaKcal == 0 && deltaDistM == 0) {
+                continue; // nothing changed
+            }
+
+            baseTotalSteps = (long) totalSteps;
+            baseTotalKcal = totalKcal;
+            baseTotalDistMeters = totalDistMeters;
 
             final LSBand5ActivitySample sample = new LSBand5ActivitySample();
             sample.setTimestamp((int) utcSeconds);
-            sample.setSteps(steps);
-            sample.setDistanceCm(distanceMeters * 100); // protocol distance is meters
-            sample.setActiveCalories((int) (calories * 1000f)); // provider expects calories, not kcal
+            sample.setSteps(deltaSteps);
+            sample.setDistanceCm(deltaDistM * 100); // protocol distance is meters
+            sample.setActiveCalories(deltaKcal); // already in calories
             sample.setRawKind(ActivityKind.ACTIVITY.getCode());
-            sample.setRawIntensity(steps);
+            sample.setRawIntensity(deltaSteps);
             sample.setHeartRate(ActivitySample.NOT_MEASURED);
             samples.add(sample);
         }
@@ -356,6 +378,11 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return;
         }
         persistSamples(samples);
+    }
+
+    private static int countMeasurementRecords(final byte[] payload) {
+        final int dataLen = payload.length - 1; // minus command byte
+        return dataLen / 19;
     }
 
     private long lastStoredUtcSeconds = Long.MIN_VALUE;
