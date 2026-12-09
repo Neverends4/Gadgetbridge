@@ -23,6 +23,7 @@ import java.util.regex.Pattern;
 import nodomain.freeyourgadget.gadgetbridge.R;
 import nodomain.freeyourgadget.gadgetbridge.devices.DeviceCoordinator;
 import nodomain.freeyourgadget.gadgetbridge.devices.SampleProvider;
+import de.greenrobot.dao.DaoSession;
 import nodomain.freeyourgadget.gadgetbridge.devices.generic_hr.GenericHeartRateCoordinator;
 import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
 import nodomain.freeyourgadget.gadgetbridge.impl.GBDeviceCandidate;
@@ -95,7 +96,7 @@ public class LSBand5Coordinator extends GenericHeartRateCoordinator {
     }
 
     @Override
-    public SampleProvider<? extends ActivitySample> getSampleProvider(final GBDevice device, final de.greenrobot.dao.DaoSession session) {
+    public SampleProvider<? extends ActivitySample> getSampleProvider(final GBDevice device, final DaoSession session) {
         return new LSBand5SampleProvider(device, session);
     }
 }

@@ -399,7 +399,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 sample.setUserId(user.getId());
                 sample.setProvider(provider);
             }
-            provider.addGBActivitySamples(fresh.toArray(new LSBand5ActivitySample[0]));
+            provider.addGBActivitySamples(fresh);
             lastStoredUtcSeconds = Math.max(lastStoredUtcSeconds,
                     fresh.get(fresh.size() - 1).getTimestamp());
             LOG.warn("LSBAND5 stored {} new activity samples", fresh.size());
