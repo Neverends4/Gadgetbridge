@@ -10,7 +10,6 @@ import org.slf4j.LoggerFactory;
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
 import java.util.Map;
-import java.util.TimeZone;
 import java.util.TreeMap;
 
 import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventVersionInfo;
@@ -36,8 +35,10 @@ import nodomain.freeyourgadget.gadgetbridge.util.StringUtils;
  * </ul>
  *
  * <p>The band sends a login request on A501 after notifications are enabled.
- * The phone answers on A502 with: 01 + unix timestamp(4) + timezone hour + 02.
- * After that the band pushes protobuf measurement data on A501.</p>
+ * The official app decodes A5 packets with expected commandVersion "AA01", so
+ * the login response is: 01 + unix timestamp(4) + timezone code 0x50 + 02,
+ * wrapped with commandVersion AA01 and the Lifesense CRC32. After that the
+ * band pushes protobuf measurement data on A501.</p>
  */
 public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     private static final Logger LOG = LoggerFactory.getLogger(LSBand5Support.class);
@@ -45,6 +46,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     private final DeviceInfoProfile<LSBand5Support> deviceInfoProfile;
 
     private boolean authSent = false;
+    private byte[] currentCommandVersion;
     private String currentSerial;
     private int currentTotalLength;
     private int currentFrameCount;
@@ -169,20 +171,24 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             currentSerial = serial;
             currentTotalLength = totalLength;
             currentFrameCount = frameCount;
+            // PedometerWorker decodes A5 packets with expected commandVersion "AA01".
+            // When bytes 4..5 are AA01, that is the command version, not payload.
+            if (value.length >= 6 && (value[4] & 0xff) == 0xAA && (value[5] & 0xff) == 0x01) {
+                currentCommandVersion = new byte[]{(byte) 0xAA, 0x01};
+            }
         }
 
         currentFrames.put(frameSeq, Arrays.copyOfRange(value, 4, value.length));
-        LOG.warn("LSBAND5 A5 frame serial={} len={} seq={}/{} raw={}",
-                serial, totalLength, frameSeq, frameCount, hex);
+        LOG.warn("LSBAND5 A5 frame serial={} len={} seq={}/{} cmdVer={} raw={}",
+                serial, totalLength, frameSeq, frameCount,
+                currentCommandVersion == null ? "null" : StringUtils.bytesToHex(currentCommandVersion),
+                hex);
 
-        // The login response only needs the packet serial and the (possibly null)
-        // command version. The official app waits for the full login packet, but
-        // waiting for the continuation frame can stall forever on some firmware.
-        // Since this is the first A5 frame on A501 after connect, it is the
-        // login request, so answer immediately.
+        // Answer immediately: the auth response only needs the serial and the
+        // command version. Waiting for the continuation frame can stall forever.
         if (!authSent && frameSeq == 1) {
             LOG.warn("LSBAND5 login request detected, sending auth response immediately");
-            sendAuthResponse(parseHexBytes(serial));
+            sendAuthResponse(parseHexBytes(serial), currentCommandVersion);
             authSent = true;
         }
 
@@ -229,23 +235,20 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
 
         final byte[] content = Arrays.copyOf(joined, contentLength);
         final byte[] crc = Arrays.copyOfRange(joined, contentLength, contentLength + 4);
-        final byte[] packetSerial = parseHexBytes(currentSerial);
+        final byte[] payload = currentCommandVersion == null
+                ? content
+                : Arrays.copyOfRange(content, Math.min(currentCommandVersion.length, content.length), content.length);
 
-        LOG.warn("LSBAND5 packet complete serial={} cmd={} crc={} content={}",
+        LOG.warn("LSBAND5 packet complete serial={} cmd={} crc={} payload={}",
                 currentSerial,
-                content.length > 0 ? String.format("%02X", content[0] & 0xff) : "(empty)",
+                payload.length > 0 ? String.format("%02X", payload[0] & 0xff) : "(empty)",
                 StringUtils.bytesToHex(crc),
-                StringUtils.bytesToHex(content));
-
-        if (fromStartFrame && !authSent) {
-            sendAuthResponse(packetSerial);
-            authSent = true;
-        }
+                StringUtils.bytesToHex(payload));
 
         resetPacketState();
     }
 
-    private void sendAuthResponse(final byte[] packetSerial) {
+    private void sendAuthResponse(final byte[] packetSerial, final byte[] commandVersion) {
         final BluetoothGattCharacteristic writeCharacteristic =
                 getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
         if (writeCharacteristic == null) {
@@ -253,8 +256,8 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return;
         }
 
-        final byte[] command = buildAuthCommand();
-        final byte[] frame = encodeA5Frame(packetSerial, command);
+        final byte[] command = buildAuthCommand(commandVersion != null);
+        final byte[] frame = encodeA5Frame(packetSerial, command, commandVersion);
         LOG.warn("LSBAND5 sending auth response: {}", StringUtils.bytesToHex(frame));
 
         try {
@@ -265,10 +268,14 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
     }
 
-    /** 01 + unix timestamp (4 bytes BE) + timezone hour + 02. */
-    private static byte[] buildAuthCommand() {
+    /**
+     * 01 + unix timestamp (4 bytes BE) + timezone code + 02.
+     * With commandVersion AA01 the official app uses getTimezoneCode() => 0x50
+     * for UTC+8; without it uses the raw hour offset (0x08).
+     */
+    private static byte[] buildAuthCommand(final boolean hasCommandVersion) {
         final long timestampSeconds = System.currentTimeMillis() / 1000L;
-        final int timezoneHour = TimeZone.getDefault().getRawOffset() / (60 * 60 * 1000);
+        final int timezone = hasCommandVersion ? 0x50 : 0x08;
 
         final ByteArrayOutputStream payload = new ByteArrayOutputStream();
         payload.write(0x01);
@@ -276,23 +283,33 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         payload.write((int) (timestampSeconds >>> 16) & 0xff);
         payload.write((int) (timestampSeconds >>> 8) & 0xff);
         payload.write((int) timestampSeconds & 0xff);
-        payload.write(timezoneHour & 0xff);
+        payload.write(timezone);
         payload.write(0x02);
         return payload.toByteArray();
     }
 
     /**
-     * Frame used by official encodePackage(serial, command, null):
-     * serial(2) length(1) frameSeq(1) command crc32(command).
-     * The length field is command.length + 4.
+     * Official encodePackage(serial, command, commandVersion):
+     * serial(2) length(1) frameSeq(1) [commandVersion] command crc32([commandVersion]+command).
+     * The length field is (commandVersion.length + command.length) + 4.
      */
-    private static byte[] encodeA5Frame(final byte[] packetSerial, final byte[] command) {
-        final long crc = crc32(command);
+    private static byte[] encodeA5Frame(final byte[] packetSerial,
+                                        final byte[] command,
+                                        final byte[] commandVersion) {
+        final ByteArrayOutputStream body = new ByteArrayOutputStream();
+        final int versionLength = commandVersion == null ? 0 : commandVersion.length;
+        if (commandVersion != null) {
+            body.write(commandVersion, 0, commandVersion.length);
+        }
+        body.write(command, 0, command.length);
+        final byte[] bodyBytes = body.toByteArray();
+        final long crc = crc32(bodyBytes);
+
         final ByteArrayOutputStream frame = new ByteArrayOutputStream();
         frame.write(packetSerial, 0, packetSerial.length);
-        frame.write(command.length + 4);
+        frame.write(bodyBytes.length + 4);
         frame.write(0x01);
-        frame.write(command, 0, command.length);
+        frame.write(bodyBytes, 0, bodyBytes.length);
         frame.write((int) (crc >>> 24) & 0xff);
         frame.write((int) (crc >>> 16) & 0xff);
         frame.write((int) (crc >>> 8) & 0xff);
@@ -329,6 +346,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         currentSerial = null;
         currentTotalLength = 0;
         currentFrameCount = 0;
+        currentCommandVersion = null;
         currentFrames.clear();
     }
 }
