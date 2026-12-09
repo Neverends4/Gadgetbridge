@@ -260,12 +260,17 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         final byte[] frame = encodeA5Frame(packetSerial, command, commandVersion);
         LOG.warn("LSBAND5 sending auth response: {}", StringUtils.bytesToHex(frame));
 
-        try {
-            final TransactionBuilder builder = performInitialized("LSBAND5 A5 auth response");
-            builder.write(writeCharacteristic, frame);
-        } catch (final java.io.IOException e) {
-            LOG.error("LSBAND5 failed to send A5 auth response", e);
-        }
+        // IMPORTANT: do NOT use performInitialized() here. The login request is
+        // delivered from onCharacteristicChanged while initializeDevice() is
+        // still running (state INITIALIZING). performInitialized() would then
+        // enqueue a CheckInitializedAction; by the time it executes the device
+        // is already INITIALIZED, so the action aborts and cancels this write.
+        // That is why the band never received the auth frame and kept retrying
+        // login every 7s until it disconnected. Use a plain transaction instead.
+        final TransactionBuilder builder = createTransactionBuilder("LSBAND5 A5 auth response");
+        builder.write(writeCharacteristic, frame);
+        builder.queue();
+        LOG.warn("LSBAND5 auth response queued to A502");
     }
 
     /**
