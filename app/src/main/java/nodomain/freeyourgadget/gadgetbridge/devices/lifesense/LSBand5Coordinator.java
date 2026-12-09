@@ -96,6 +96,12 @@ public class LSBand5Coordinator extends GenericHeartRateCoordinator {
     }
 
     @Override
+    public boolean supportsStepCounter(@NonNull final GBDevice device) {
+        // Required for the device card / dashboard daily totals to be loaded.
+        return true;
+    }
+
+    @Override
     public SampleProvider<? extends ActivitySample> getSampleProvider(final GBDevice device, final DaoSession session) {
         return new LSBand5SampleProvider(device, session);
     }

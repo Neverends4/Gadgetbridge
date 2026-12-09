@@ -1,0 +1,699 @@
+package nodomain.freeyourgadget.gadgetbridge.service.devices.lifesense;
+
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.content.Intent;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+import nodomain.freeyourgadget.gadgetbridge.GBApplication;
+import nodomain.freeyourgadget.gadgetbridge.database.DBHandler;
+import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
+import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventBatteryInfo;
+import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventVersionInfo;
+import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5Constants;
+import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5SampleProvider;
+import nodomain.freeyourgadget.gadgetbridge.entities.DaoSession;
+import nodomain.freeyourgadget.gadgetbridge.entities.Device;
+import nodomain.freeyourgadget.gadgetbridge.entities.LSBand5ActivitySample;
+import nodomain.freeyourgadget.gadgetbridge.entities.User;
+import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
+import nodomain.freeyourgadget.gadgetbridge.model.ActivityKind;
+import nodomain.freeyourgadget.gadgetbridge.model.ActivitySample;
+import nodomain.freeyourgadget.gadgetbridge.service.btle.AbstractBTLESingleDeviceSupport;
+import nodomain.freeyourgadget.gadgetbridge.service.btle.GattService;
+import nodomain.freeyourgadget.gadgetbridge.service.btle.TransactionBuilder;
+import nodomain.freeyourgadget.gadgetbridge.service.btle.profiles.IntentListener;
+import nodomain.freeyourgadget.gadgetbridge.service.btle.profiles.deviceinfo.DeviceInfo;
+import nodomain.freeyourgadget.gadgetbridge.service.btle.profiles.deviceinfo.DeviceInfoProfile;
+import nodomain.freeyourgadget.gadgetbridge.util.StringUtils;
+
+/**
+ * Experimental support for the Lifesense A5 pedometer protocol (LS BAND 5).
+ *
+ * <p>Protocol facts extracted from Lifesense 4.10.1:</p>
+ * <ul>
+ *     <li>service A500, notify/indicate A501, write A502</li>
+ *     <li>A5 frame: packetSerial(2) length(1) frameSeq(1) command... crc32(4)</li>
+ *     <li>FE01 is the header of the protobuf payload stream, NOT the A5 frame header</li>
+ *     <li>CRC32: polynomial 0xEDB88320, init 0, no final xor</li>
+ * </ul>
+ *
+ * <p>The band sends a login request on A501 after notifications are enabled.
+ * The official app decodes A5 packets with expected commandVersion "AA01", so
+ * the login response is: 01 + unix timestamp(4) + timezone code 0x50 + 02,
+ * wrapped with commandVersion AA01 and the Lifesense CRC32. After that the
+ * band pushes protobuf measurement data on A501.</p>
+ */
+public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
+    private static final Logger LOG = LoggerFactory.getLogger(LSBand5Support.class);
+
+    private final DeviceInfoProfile<LSBand5Support> deviceInfoProfile;
+
+    private boolean authSent = false;
+    private byte[] currentCommandVersion;
+    private String currentSerial;
+    private int currentTotalLength;
+    private int currentFrameCount;
+    private final Map<Integer, byte[]> currentFrames = new TreeMap<>();
+
+    public LSBand5Support() {
+        super(LOG);
+        LOG.warn("LSBAND5 support constructed");
+
+        addSupportedService(LSBand5Constants.UUID_SERVICE_A5);
+        addSupportedService(GattService.SERVICE_DEVICE_INFORMATION.uuid);
+
+        final IntentListener listener = intent -> {
+            if (DeviceInfoProfile.ACTION_DEVICE_INFO.equals(intent.getAction())) {
+                final DeviceInfo info = intent.getParcelableExtra(DeviceInfoProfile.EXTRA_DEVICE_INFO);
+                if (info != null) {
+                    final GBDeviceEventVersionInfo versionCmd = new GBDeviceEventVersionInfo();
+                    versionCmd.hwVersion = info.getHardwareRevision();
+                    versionCmd.fwVersion = info.getFirmwareRevision();
+                    handleGBDeviceEvent(versionCmd);
+                    LOG.warn("LSBAND5 version info: hw={} fw={}", info.getHardwareRevision(), info.getFirmwareRevision());
+                }
+            }
+        };
+        deviceInfoProfile = new DeviceInfoProfile<>(this);
+        deviceInfoProfile.addListener(listener);
+        addSupportedProfile(deviceInfoProfile);
+    }
+
+    @Override
+    public boolean useAutoConnect() {
+        return false;
+    }
+
+    @Override
+    protected TransactionBuilder initializeDevice(final TransactionBuilder builder) {
+        LOG.warn("LSBAND5 initializeDevice start");
+        builder.setDeviceState(GBDevice.State.INITIALIZING);
+        authSent = false;
+        resetPacketState();
+        // Re-baseline the realtime activity totals for this session.
+        baseTotalSteps = null;
+        baseTotalKcal = null;
+        baseTotalDistMeters = null;
+        lastStoredLoaded = false;
+
+        deviceInfoProfile.requestDeviceInfo(builder);
+
+        final BluetoothGattCharacteristic notifyCharacteristic =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A501);
+        final BluetoothGattCharacteristic writeCharacteristic =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
+
+        LOG.warn("LSBAND5 characteristics: A501={} A502={}",
+                notifyCharacteristic != null, writeCharacteristic != null);
+
+        if (notifyCharacteristic != null) {
+            builder.notify(notifyCharacteristic, true);
+            LOG.warn("LSBAND5 enabled A501 notifications");
+        } else {
+            LOG.warn("LSBAND5 A501 characteristic not found - no login request can be received");
+        }
+        // The official app enables notifications on A501, A502 AND A503 of the
+        // A5 service (BluetoothGattHandler enable list + PedometerPairWorker
+        // case 10). Data pushes may arrive on A503, so subscribe to it too.
+        final BluetoothGattCharacteristic notifyA503 =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A503);
+        if (notifyA503 != null) {
+            builder.notify(notifyA503, true);
+            LOG.warn("LSBAND5 enabled A503 notifications");
+        }
+        if (writeCharacteristic == null) {
+            LOG.warn("LSBAND5 A502 characteristic not found - cannot answer login request");
+        }
+
+        builder.setDeviceState(GBDevice.State.INITIALIZED);
+        return builder;
+    }
+
+    @Override
+    public boolean onCharacteristicChanged(final BluetoothGatt gatt,
+                                           final BluetoothGattCharacteristic characteristic,
+                                           final byte[] value) {
+        final String hex = StringUtils.bytesToHex(value);
+        LOG.warn("LSBAND5 notify uuid={} bytes={}", characteristic.getUuid(), hex);
+
+        if (super.onCharacteristicChanged(gatt, characteristic, value)) {
+            return true;
+        }
+
+        // Both A501 (indicate) and A503 (notify) carry band->phone frames.
+        if (!LSBand5Constants.UUID_CHAR_A501.equals(characteristic.getUuid())
+                && !LSBand5Constants.UUID_CHAR_A503.equals(characteristic.getUuid())) {
+            return false;
+        }
+
+        if (isProtobufFrame(value)) {
+            LOG.warn("LSBAND5 protobuf chunk: {}", hex);
+            return true;
+        }
+
+        if (isA5FrameStart(value)) {
+            handleA5FrameStart(value, hex);
+            return true;
+        }
+
+        if (currentSerial != null) {
+            handleA5FrameContinuation(value, hex);
+            return true;
+        }
+
+        LOG.warn("LSBAND5 unrecognized A501/A503 payload: {}", hex);
+        return true;
+    }
+
+    private static boolean isProtobufFrame(final byte[] value) {
+        return value.length >= 4
+                && (value[0] & 0xff) == 0xFE
+                && (value[1] & 0xff) == 0x01;
+    }
+
+    /**
+     * Official detection: the first byte of an A5 packet serial has bit 7 set.
+     * Default push serial is 8000, login serials are typically 8xxx.
+     */
+    private static boolean isA5FrameStart(final byte[] value) {
+        return value.length >= 8 && (value[0] & 0x80) != 0;
+    }
+
+    private void handleA5FrameStart(final byte[] value, final String hex) {
+        final String serial = String.format("%02X%02X", value[0] & 0xff, value[1] & 0xff);
+        final int totalLength = value[2] & 0xff;
+        final int frameSeq = value[3] & 0xff;
+        final int frameCount = calculateFrameCount(totalLength);
+
+        if (frameSeq == 1 || !serial.equals(currentSerial)) {
+            resetPacketState();
+            currentSerial = serial;
+            currentTotalLength = totalLength;
+            currentFrameCount = frameCount;
+            // PedometerWorker decodes A5 packets with expected commandVersion "AA01".
+            // When bytes 4..5 are AA01, that is the command version, not payload.
+            if (value.length >= 6 && (value[4] & 0xff) == 0xAA && (value[5] & 0xff) == 0x01) {
+                currentCommandVersion = new byte[]{(byte) 0xAA, 0x01};
+            }
+        }
+
+        currentFrames.put(frameSeq, Arrays.copyOfRange(value, 4, value.length));
+        LOG.warn("LSBAND5 A5 frame serial={} len={} seq={}/{} cmdVer={} raw={}",
+                serial, totalLength, frameSeq, frameCount,
+                currentCommandVersion == null ? "null" : StringUtils.bytesToHex(currentCommandVersion),
+                hex);
+
+        // Answer immediately: the auth response only needs the serial and the
+        // command version. Waiting for the continuation frame can stall forever.
+        if (!authSent && frameSeq == 1) {
+            LOG.warn("LSBAND5 login request detected, sending auth response immediately");
+            sendAuthResponse(parseHexBytes(serial), currentCommandVersion);
+            authSent = true;
+        }
+
+        finishPacketIfComplete(true);
+    }
+
+    private void handleA5FrameContinuation(final byte[] value, final String hex) {
+        final int frameSeq = value[0] & 0xff;
+        currentFrames.put(frameSeq, Arrays.copyOfRange(value, 1, value.length));
+        LOG.warn("LSBAND5 A5 continuation seq={}/{} raw={}",
+                frameSeq, currentFrameCount, hex);
+        finishPacketIfComplete(false);
+    }
+
+    private static int calculateFrameCount(final int totalLength) {
+        if (totalLength <= 16) {
+            return 1;
+        }
+        // Official parser uses Math.ceil((length - 16) / 19.0) + 1.
+        // Integer division here would treat a 22-byte login packet as 1 frame
+        // and discard its continuation frame.
+        return (int) Math.ceil((totalLength - 16) / 19.0) + 1;
+    }
+
+    private void finishPacketIfComplete(final boolean fromStartFrame) {
+        if (currentSerial == null || currentFrames.isEmpty() || currentFrames.size() < currentFrameCount) {
+            return;
+        }
+
+        final ByteArrayOutputStream allFrames = new ByteArrayOutputStream();
+        for (final byte[] frame : currentFrames.values()) {
+            allFrames.write(frame, 0, frame.length);
+        }
+        final byte[] joined = allFrames.toByteArray();
+
+        // "length" counts 4 header bytes + content + 4 CRC bytes, so the
+        // decoded content is length - 4 bytes and the CRC is the following 4.
+        final int contentLength = Math.max(0, currentTotalLength - 4);
+        if (joined.length < contentLength + 4) {
+            LOG.warn("LSBAND5 incomplete packet data, waiting for more frames: joined={} expected>={}",
+                    joined.length, contentLength + 4);
+            return;
+        }
+
+        final byte[] content = Arrays.copyOf(joined, contentLength);
+        final byte[] crc = Arrays.copyOfRange(joined, contentLength, contentLength + 4);
+        final byte[] payload = currentCommandVersion == null
+                ? content
+                : Arrays.copyOfRange(content, Math.min(currentCommandVersion.length, content.length), content.length);
+
+        LOG.warn("LSBAND5 packet complete serial={} cmd={} crc={} payload={}",
+                currentSerial,
+                payload.length > 0 ? String.format("%02X", payload[0] & 0xff) : "(empty)",
+                StringUtils.bytesToHex(crc),
+                StringUtils.bytesToHex(payload));
+
+        respondToPacket(parseHexBytes(currentSerial), payload, currentCommandVersion);
+
+        resetPacketState();
+    }
+
+    /**
+     * Official PedometerWorker.analyzeDataPacket():
+     * - command 0x50 (PEDOMETER_DEVIE_INFO): reply with the 28-byte user info record.
+     * - 0x51: real-time activity push (every ~20s while values change) carrying the
+     *   DAY CUMULATIVE totals. They are differenced into per-interval increments
+     *   and stored, so the charts show data without waiting for the hourly archive.
+     * - 0x57: hourly archive record — but its values are also DAY CUMULATIVE
+     *   (verified against the band screen), so storing them directly would corrupt
+     *   the charts. ACK only; the 0x51 stream already covers the same window.
+     * - any other command: reply with a 2-byte normal ACK (getNormalResponsePackage("01", cmd) = cmd + 0x01).
+     */
+    private void respondToPacket(final byte[] packetSerial, final byte[] payload, final byte[] commandVersion) {
+        if (payload.length == 0) {
+            return;
+        }
+        final int cmd = payload[0] & 0xff;
+        if (cmd == 0xFE) {
+            return; // login request, already answered
+        }
+        if (cmd == 0x50) {
+            sendUserInfoResponse(packetSerial, commandVersion);
+        } else if (cmd == 0x51) {
+            handleRealtimeActivity(payload);
+            sendNormalAck(packetSerial, (byte) cmd, commandVersion);
+        } else if (cmd == 0x52) {
+            // Periodic status push (~5 min). Last byte tracks the battery
+            // percentage (observed 0x61-0x63 = 97-99% at ~3.94V).
+            handleStatusPush(payload);
+            sendNormalAck(packetSerial, (byte) cmd, commandVersion);
+        } else {
+            sendNormalAck(packetSerial, (byte) cmd, commandVersion);
+        }
+    }
+
+    /** Extract the battery percentage from the 0x52 status push. */
+    private void handleStatusPush(final byte[] payload) {
+        if (payload.length < 2) {
+            return;
+        }
+        final int batteryPercent = payload[payload.length - 1] & 0xff;
+        if (batteryPercent > 100) {
+            LOG.warn("LSBAND5 status push battery value out of range: {}", batteryPercent);
+            return;
+        }
+        LOG.warn("LSBAND5 status push battery={}%", batteryPercent);
+        final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
+        batteryEvent.setLevel(batteryPercent);
+        handleGBDeviceEvent(batteryEvent);
+    }
+
+    // Cumulative-totals baseline for the 0x51 realtime stream. The first record
+    // of a session only establishes the baseline; increments are derived from it.
+    private Long baseTotalSteps;
+    private Float baseTotalKcal;
+    private Integer baseTotalDistMeters;
+
+    /**
+     * 0x51 realtime records use the same 19-byte "pedometerMeasurementPerTime"
+     * layout, but the values are running day totals. Difference them into
+     * per-interval samples so the charts show actual movement.
+     */
+    private void handleRealtimeActivity(final byte[] payload) {
+        final int recordCount = countMeasurementRecords(payload);
+        final List<LSBand5ActivitySample> samples = new ArrayList<>();
+        for (int i = 0; i < recordCount; i++) {
+            final int o = 1 + i * 19; // skip command byte
+            if (o + 19 > payload.length) {
+                break;
+            }
+            final int totalSteps = u24be(payload, o);
+            final long utcSeconds = u32be(payload, o + 3) & 0xffffffffL;
+            final float totalKcal = lFloat(payload, o + 9);
+            final int totalDistMeters = u16be(payload, o + 15);
+
+            LOG.warn("LSBAND5 realtime activity utc={} totalSteps={} totalKcal={} totalDist={}m",
+                    utcSeconds, totalSteps, String.format("%.1f", totalKcal), totalDistMeters);
+
+            if (baseTotalSteps == null || baseTotalKcal == null || baseTotalDistMeters == null) {
+                // First record of a session: establish baseline, store nothing.
+                baseTotalSteps = (long) totalSteps;
+                baseTotalKcal = totalKcal;
+                baseTotalDistMeters = totalDistMeters;
+                LOG.warn("LSBAND5 realtime baseline set: steps={} kcal={} dist={}",
+                        totalSteps, String.format("%.1f", totalKcal), totalDistMeters);
+                continue;
+            }
+
+            final int deltaSteps = (int) (totalSteps - baseTotalSteps);
+            final int deltaKcal = Math.round((totalKcal - baseTotalKcal) * 1000f);
+            final int deltaDistM = totalDistMeters - baseTotalDistMeters;
+
+            if (deltaSteps < 0 || deltaKcal < 0 || deltaDistM < 0) {
+                // day rollover or band reset: re-baseline and drop
+                LOG.warn("LSBAND5 realtime counter reset detected, re-baselining");
+                baseTotalSteps = (long) totalSteps;
+                baseTotalKcal = totalKcal;
+                baseTotalDistMeters = totalDistMeters;
+                continue;
+            }
+            if (deltaSteps == 0 && deltaKcal == 0 && deltaDistM == 0) {
+                continue; // nothing changed
+            }
+
+            baseTotalSteps = (long) totalSteps;
+            baseTotalKcal = totalKcal;
+            baseTotalDistMeters = totalDistMeters;
+
+            final LSBand5ActivitySample sample = new LSBand5ActivitySample();
+            sample.setTimestamp((int) utcSeconds);
+            sample.setSteps(deltaSteps);
+            sample.setDistanceCm(deltaDistM * 100); // protocol distance is meters
+            sample.setActiveCalories(deltaKcal); // already in calories
+            sample.setRawKind(ActivityKind.ACTIVITY.getCode());
+            sample.setRawIntensity(deltaSteps);
+            sample.setHeartRate(ActivitySample.NOT_MEASURED);
+            samples.add(sample);
+        }
+        if (samples.isEmpty()) {
+            return;
+        }
+        persistSamples(samples);
+    }
+
+    private static int countMeasurementRecords(final byte[] payload) {
+        final int dataLen = payload.length - 1; // minus command byte
+        return dataLen / 19;
+    }
+
+    private long lastStoredUtcSeconds = Long.MIN_VALUE;
+    private boolean lastStoredLoaded = false;
+
+    private void persistSamples(final List<LSBand5ActivitySample> samples) {
+        // The band re-pushes its whole history on every connection, so keep only
+        // records newer than what is already stored.
+        if (!lastStoredLoaded) {
+            try (DBHandler db = GBApplication.acquireDB()) {
+                final LSBand5SampleProvider p = new LSBand5SampleProvider(getDevice(), db.getDaoSession());
+                final java.util.List<LSBand5ActivitySample> existing =
+                        p.getAllActivitySamples(0, Integer.MAX_VALUE);
+                if (!existing.isEmpty()) {
+                    lastStoredUtcSeconds = existing.get(existing.size() - 1).getTimestamp();
+                }
+            } catch (final Exception e) {
+                LOG.warn("LSBAND5 could not load stored samples for dedup", e);
+            }
+            lastStoredLoaded = true;
+            LOG.warn("LSBAND5 dedup baseline: {}", lastStoredUtcSeconds);
+        }
+        final List<LSBand5ActivitySample> fresh = new ArrayList<>();
+        for (final LSBand5ActivitySample s : samples) {
+            if (s.getTimestamp() > lastStoredUtcSeconds) {
+                fresh.add(s);
+            }
+        }
+        if (fresh.isEmpty()) {
+            LOG.warn("LSBAND5 all {} samples already stored, skipping", samples.size());
+            return;
+        }
+        try (DBHandler db = GBApplication.acquireDB()) {
+            final DaoSession session = db.getDaoSession();
+            final LSBand5SampleProvider provider =
+                    new LSBand5SampleProvider(getDevice(), session);
+            final Device device = DBHelper.getDevice(getDevice(), session);
+            final User user = DBHelper.getUser(session);
+            for (final LSBand5ActivitySample sample : fresh) {
+                sample.setDeviceId(device.getId());
+                sample.setUserId(user.getId());
+                sample.setProvider(provider);
+            }
+            provider.addGBActivitySamples(fresh);
+            lastStoredUtcSeconds = Math.max(lastStoredUtcSeconds,
+                    fresh.get(fresh.size() - 1).getTimestamp());
+            LOG.warn("LSBAND5 stored {} new activity samples", fresh.size());
+        } catch (final Exception e) {
+            LOG.error("LSBAND5 failed to store activity samples", e);
+        }
+    }
+
+    private static int u24be(final byte[] b, final int o) {
+        return ((b[o] & 0xff) << 16) | ((b[o + 1] & 0xff) << 8) | (b[o + 2] & 0xff);
+    }
+
+    private static int u16be(final byte[] b, final int o) {
+        return ((b[o] & 0xff) << 8) | (b[o + 1] & 0xff);
+    }
+
+    private static long u32be(final byte[] b, final int o) {
+        return ((long) (b[o] & 0xff) << 24) | ((long) (b[o + 1] & 0xff) << 16)
+                | ((long) (b[o + 2] & 0xff) << 8) | (b[o + 3] & 0xff);
+    }
+
+    /** Official toSFloat: first nibble = signed exponent, remaining 3 hex digits = mantissa. */
+    private static float sFloat(final byte[] b, final int o) {
+        final int raw = ((b[o] & 0xff) << 8) | (b[o + 1] & 0xff);
+        int exponent = (raw >>> 12) & 0xf;
+        if (exponent > 7) {
+            exponent -= 16;
+        }
+        final int mantissa = raw & 0x0fff;
+        return (float) (mantissa * Math.pow(10.0, exponent));
+    }
+
+    /** Official toFloat: first byte (signed) = exponent, remaining 3 bytes = mantissa. */
+    private static float lFloat(final byte[] b, final int o) {
+        int exponent = b[o]; // signed byte
+        final int mantissa = u24be(b, o + 1);
+        return (float) (mantissa * Math.pow(10.0, exponent));
+    }
+
+    private void sendUserInfoResponse(final byte[] packetSerial, final byte[] commandVersion) {
+        final BluetoothGattCharacteristic writeCharacteristic =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
+        if (writeCharacteristic == null) {
+            LOG.warn("LSBAND5 A502 missing, cannot send user info response");
+            return;
+        }
+        final byte[] userInfo = buildUserInfoCommand();
+        writeA502(writeCharacteristic, packetSerial, userInfo, commandVersion, "user info response");
+    }
+
+    private void sendNormalAck(final byte[] packetSerial, final byte cmd, final byte[] commandVersion) {
+        final BluetoothGattCharacteristic writeCharacteristic =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
+        if (writeCharacteristic == null) {
+            return;
+        }
+        final byte[] ack = new byte[]{cmd, 0x01};
+        LOG.warn("LSBAND5 sending normal ack cmd={}", String.format("%02X", cmd & 0xff));
+        writeA502(writeCharacteristic, packetSerial, ack, commandVersion, "normal ack");
+    }
+
+    private void writeA502(final BluetoothGattCharacteristic writeCharacteristic,
+                           final byte[] packetSerial,
+                           final byte[] command,
+                           final byte[] commandVersion,
+                           final String what) {
+        final List<byte[]> frames = encodeA5Frames(packetSerial, command, commandVersion);
+        final TransactionBuilder builder = createTransactionBuilder("LSBAND5 A5 response");
+        for (final byte[] frame : frames) {
+            LOG.warn("LSBAND5 sending {}: frame {} {}", what,
+                    frames.size() > 1 ? "(multi)" : "", StringUtils.bytesToHex(frame));
+            builder.write(writeCharacteristic, frame);
+        }
+        builder.queue();
+    }
+
+    /**
+     * Official getPedometerUserInfoByte(getDefaultPedometerUserInfo()): 28 bytes.
+     * [0]=0x50, [1..4]=unix ts, [5..8]=weight 70.0f (0x428C0000 BE),
+     * [9..12]=height 1.75f (0x3FC00000 BE), [13]=target STEP(1),
+     * [14..17]=weekly step target 100000 (0x000186A0 BE), [18..21]=0 (clearData=0),
+     * [22]=0, [23]=heart rate detect enabled(1), [24..27]=detect disable window 08:00-22:00.
+     */
+    private static byte[] buildUserInfoCommand() {
+        final long timestampSeconds = System.currentTimeMillis() / 1000L;
+
+        final ByteArrayOutputStream payload = new ByteArrayOutputStream(28);
+        payload.write(0x50);
+        payload.write((int) (timestampSeconds >>> 24) & 0xff);
+        payload.write((int) (timestampSeconds >>> 16) & 0xff);
+        payload.write((int) (timestampSeconds >>> 8) & 0xff);
+        payload.write((int) timestampSeconds & 0xff);
+        // weight 70.0f, IEEE-754 big endian
+        payload.write(0x42);
+        payload.write(0x8C);
+        payload.write(0x00);
+        payload.write(0x00);
+        // height 1.75f, IEEE-754 big endian
+        payload.write(0x3F);
+        payload.write(0xC0);
+        payload.write(0x00);
+        payload.write(0x00);
+        // target state STEP
+        payload.write(0x01);
+        // weekly step target 100000
+        payload.write(0x00);
+        payload.write(0x01);
+        payload.write(0x86);
+        payload.write(0xA0);
+        payload.write(0x00);
+        payload.write(0x00);
+        payload.write(0x00);
+        payload.write(0x00); // clearData = 0
+        payload.write(0x00);
+        payload.write(0x01); // heart rate detection enabled
+        payload.write(0x08); // disable start 08:00
+        payload.write(0x00);
+        payload.write(0x16); // disable end 22:00
+        payload.write(0x00);
+        return payload.toByteArray();
+    }
+
+    private void sendAuthResponse(final byte[] packetSerial, final byte[] commandVersion) {
+        final BluetoothGattCharacteristic writeCharacteristic =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_A502);
+        if (writeCharacteristic == null) {
+            LOG.warn("LSBAND5 A502 characteristic not found, cannot send auth response");
+            return;
+        }
+
+        final byte[] command = buildAuthCommand(commandVersion != null);
+        final List<byte[]> frames = encodeA5Frames(packetSerial, command, commandVersion);
+        final TransactionBuilder builder = createTransactionBuilder("LSBAND5 A5 auth response");
+        for (final byte[] frame : frames) {
+            LOG.warn("LSBAND5 sending auth response: {}", StringUtils.bytesToHex(frame));
+            builder.write(writeCharacteristic, frame);
+        }
+        builder.queue();
+        LOG.warn("LSBAND5 auth response queued to A502");
+    }
+
+    /**
+     * 01 + unix timestamp (4 bytes BE) + timezone code + 02.
+     * With commandVersion AA01 the official app uses getTimezoneCode() => 0x50
+     * for UTC+8; without it uses the raw hour offset (0x08).
+     */
+    private static byte[] buildAuthCommand(final boolean hasCommandVersion) {
+        final long timestampSeconds = System.currentTimeMillis() / 1000L;
+        final int timezone = hasCommandVersion ? 0x50 : 0x08;
+
+        final ByteArrayOutputStream payload = new ByteArrayOutputStream();
+        payload.write(0x01);
+        payload.write((int) (timestampSeconds >>> 24) & 0xff);
+        payload.write((int) (timestampSeconds >>> 16) & 0xff);
+        payload.write((int) (timestampSeconds >>> 8) & 0xff);
+        payload.write((int) timestampSeconds & 0xff);
+        payload.write(timezone);
+        payload.write(0x02);
+        return payload.toByteArray();
+    }
+
+    /**
+     * Official encodePackage(serial, command, commandVersion) with multi-frame
+     * splitting, required because Android BLE writes are limited to 20 payload
+     * bytes (MTU 23 - 3). A 38-byte single-frame user info response gets
+     * truncated at 21 bytes and the band rejects the CRC.
+     *
+     * <p>Official logic: body = [commandVersion] + command; data = body + crc32(body);
+     * totalLength = data.length; frame count = 1 if totalLength &le; 16,
+     * otherwise ceil((totalLength - 16) / 19) + 1.
+     * Frame 1 = serial(2) + totalLength(1) + seq(1) + data[0:16];
+     * frames 2..n = seq(1) + next 19 data bytes each.</p>
+     */
+    private static List<byte[]> encodeA5Frames(final byte[] packetSerial,
+                                               final byte[] command,
+                                               final byte[] commandVersion) {
+        final ByteArrayOutputStream body = new ByteArrayOutputStream();
+        if (commandVersion != null) {
+            body.write(commandVersion, 0, commandVersion.length);
+        }
+        body.write(command, 0, command.length);
+        final byte[] bodyBytes = body.toByteArray();
+        final long crc = crc32(bodyBytes);
+
+        // data = body + crc32
+        final byte[] data = new byte[bodyBytes.length + 4];
+        System.arraycopy(bodyBytes, 0, data, 0, bodyBytes.length);
+        data[bodyBytes.length] = (byte) (crc >>> 24);
+        data[bodyBytes.length + 1] = (byte) (crc >>> 16);
+        data[bodyBytes.length + 2] = (byte) (crc >>> 8);
+        data[bodyBytes.length + 3] = (byte) crc;
+
+        final int totalLength = data.length;
+        final int frameCount = totalLength <= 16
+                ? 1
+                : (int) Math.ceil((totalLength - 16) / 19.0) + 1;
+
+        final List<byte[]> frames = new ArrayList<>(frameCount);
+        int offset = 0;
+        for (int seq = 1; seq <= frameCount; seq++) {
+            final ByteArrayOutputStream frame = new ByteArrayOutputStream();
+            if (seq == 1) {
+                frame.write(packetSerial, 0, packetSerial.length);
+                frame.write(totalLength);
+            }
+            frame.write(seq);
+            final int chunk = seq == 1 ? 16 : 19;
+            final int end = Math.min(offset + chunk, data.length);
+            frame.write(data, offset, end - offset);
+            offset = end;
+            frames.add(frame.toByteArray());
+        }
+        return frames;
+    }
+
+    /** CRC32 with init=0, polynomial 0xEDB88320, no final xor. */
+    private static long crc32(final byte[] data) {
+        final long[] table = new long[256];
+        for (int i = 0; i < 256; i++) {
+            long value = i;
+            for (int j = 0; j < 8; j++) {
+                value = (value & 1) == 1 ? (value >>> 1) ^ 0xEDB88320L : value >>> 1;
+            }
+            table[i] = value;
+        }
+        long crc = 0;
+        for (final byte b : data) {
+            crc = (crc >>> 8) ^ table[(int) ((crc ^ b) & 0xff)];
+        }
+        return crc;
+    }
+
+    private static byte[] parseHexBytes(final String hex) {
+        final byte[] result = new byte[hex.length() / 2];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return result;
+    }
+
+    private void resetPacketState() {
+        currentSerial = null;
+        currentTotalLength = 0;
+        currentFrameCount = 0;
+        currentCommandVersion = null;
+        currentFrames.clear();
+    }
+}

@@ -17,6 +17,7 @@ import java.util.TreeMap;
 import nodomain.freeyourgadget.gadgetbridge.GBApplication;
 import nodomain.freeyourgadget.gadgetbridge.database.DBHandler;
 import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
+import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventBatteryInfo;
 import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventVersionInfo;
 import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5Constants;
 import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5SampleProvider;
@@ -302,9 +303,30 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         } else if (cmd == 0x51) {
             handleRealtimeActivity(payload);
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
+        } else if (cmd == 0x52) {
+            // Periodic status push (~5 min). Last byte tracks the battery
+            // percentage (observed 0x61-0x63 = 97-99% at ~3.94V).
+            handleStatusPush(payload);
+            sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else {
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         }
+    }
+
+    /** Extract the battery percentage from the 0x52 status push. */
+    private void handleStatusPush(final byte[] payload) {
+        if (payload.length < 2) {
+            return;
+        }
+        final int batteryPercent = payload[payload.length - 1] & 0xff;
+        if (batteryPercent > 100) {
+            LOG.warn("LSBAND5 status push battery value out of range: {}", batteryPercent);
+            return;
+        }
+        LOG.warn("LSBAND5 status push battery={}%", batteryPercent);
+        final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
+        batteryEvent.setLevel(batteryPercent);
+        handleGBDeviceEvent(batteryEvent);
     }
 
     // Cumulative-totals baseline for the 0x51 realtime stream. The first record
