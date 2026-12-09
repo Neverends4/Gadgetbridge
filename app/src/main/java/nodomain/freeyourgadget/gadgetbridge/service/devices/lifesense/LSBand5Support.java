@@ -175,6 +175,17 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         LOG.warn("LSBAND5 A5 frame serial={} len={} seq={}/{} raw={}",
                 serial, totalLength, frameSeq, frameCount, hex);
 
+        // The login response only needs the packet serial and the (possibly null)
+        // command version. The official app waits for the full login packet, but
+        // waiting for the continuation frame can stall forever on some firmware.
+        // Since this is the first A5 frame on A501 after connect, it is the
+        // login request, so answer immediately.
+        if (!authSent && frameSeq == 1) {
+            LOG.warn("LSBAND5 login request detected, sending auth response immediately");
+            sendAuthResponse(parseHexBytes(serial));
+            authSent = true;
+        }
+
         finishPacketIfComplete(true);
     }
 
