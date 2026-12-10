@@ -28,6 +28,7 @@ import nodomain.freeyourgadget.gadgetbridge.entities.User;
 import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
 import nodomain.freeyourgadget.gadgetbridge.model.ActivityKind;
 import nodomain.freeyourgadget.gadgetbridge.model.ActivitySample;
+import nodomain.freeyourgadget.gadgetbridge.model.ActivityUser;
 import nodomain.freeyourgadget.gadgetbridge.service.btle.AbstractBTLESingleDeviceSupport;
 import nodomain.freeyourgadget.gadgetbridge.service.btle.GattService;
 import nodomain.freeyourgadget.gadgetbridge.service.btle.TransactionBuilder;
@@ -290,9 +291,11 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
      * - 0x51: real-time activity push (every ~20s while values change) carrying the
      *   DAY CUMULATIVE totals. They are differenced into per-interval increments
      *   and stored, so the charts show data without waiting for the hourly archive.
-     * - 0x57: hourly archive record — but its values are also DAY CUMULATIVE
-     *   (verified against the band screen), so storing them directly would corrupt
-     *   the charts. ACK only; the 0x51 stream already covers the same window.
+     * - 0x57: hourly archive record — its values are also DAY CUMULATIVE
+     *   (verified against the band screen). Consecutive snapshots are differenced
+     *   into hourly increments, which are stored ONLY for hours without realtime
+     *   (0x51) coverage, so offline periods get hourly-resolution history
+     *   without double counting.
      * - any other command: reply with a 2-byte normal ACK (getNormalResponsePackage("01", cmd) = cmd + 0x01).
      */
     private void respondToPacket(final byte[] packetSerial, final byte[] payload, final byte[] commandVersion) {
@@ -307,6 +310,9 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             sendUserInfoResponse(packetSerial, commandVersion);
         } else if (cmd == 0x51) {
             handleRealtimeActivity(payload);
+            sendNormalAck(packetSerial, (byte) cmd, commandVersion);
+        } else if (cmd == 0x57) {
+            handleHourlyHistory(payload);
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else if (cmd == 0x52) {
             // Periodic sleep/status push (~5 min, official upZippingData pattern):
@@ -455,6 +461,15 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     private Integer baseTotalDistMeters;
     private long lastRealtimeUtc;
 
+    // 0x57 hourly archive baseline: the values are day-cumulative hourly
+    // snapshots. Consecutive same-day snapshots differenced give hourly
+    // increments, stored only for hours without realtime coverage.
+    private static final long HOURLY_SNAPSHOT_MAX_GAP_SECONDS = 7200;
+    private Long lastHourlyUtc;
+    private long lastHourlySteps;
+    private float lastHourlyKcal;
+    private int lastHourlyDistM;
+
     /**
      * 0x51 realtime records use the same 19-byte "pedometerMeasurementPerTime"
      * layout, but the values are running day totals. Difference them into
@@ -553,6 +568,125 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return;
         }
         persistSamples(samples);
+    }
+
+    /**
+     * 0x57 hourly archive records use the same 19-byte layout; the values are
+     * day-cumulative snapshots taken roughly every hour. Differencing
+     * consecutive snapshots yields hourly increments. An increment is stored
+     * only when its hour has NO stored sample with steps &gt; 0 — i.e. the
+     * phone was disconnected and the 0x51 realtime stream covers nothing there.
+     *
+     * <p>This fills past days with hourly-resolution history (reconnect bursts
+     * re-push snapshots covering previous days) while connected periods keep
+     * the finer 20 s realtime granularity, without double counting. The same
+     * coverage check doubles as re-push dedup: a stored gap sample makes its
+     * hour "covered", so re-diffed bursts skip it. Increments spanning more
+     * than {@link #HOURLY_SNAPSHOT_MAX_GAP_SECONDS} (missed snapshots) and
+     * midnight rollovers (negative delta) only re-baseline.</p>
+     */
+    private void handleHourlyHistory(final byte[] payload) {
+        final int recordCount = countMeasurementRecords(payload);
+        final List<long[]> records = new ArrayList<>(); // {utc, totalSteps}
+        final List<Object[]> extras = new ArrayList<>(); // {totalKcal, totalDistMeters}
+        for (int i = 0; i < recordCount; i++) {
+            final int o = 1 + i * 19; // skip command byte
+            if (o + 19 > payload.length) {
+                break;
+            }
+            records.add(new long[]{u32be(payload, o + 3) & 0xffffffffL, u24be(payload, o)});
+            extras.add(new Object[]{lFloat(payload, o + 9), u16be(payload, o + 15)});
+        }
+        // chronological order, mirroring handleRealtimeActivity
+        final Integer[] order = new Integer[records.size()];
+        for (int i = 0; i < order.length; i++) {
+            order[i] = i;
+        }
+        java.util.Arrays.sort(order, (a, b) -> Long.compare(records.get(a)[0], records.get(b)[0]));
+
+        final List<LSBand5ActivitySample> samples = new ArrayList<>();
+        for (final int idx : order) {
+            final long utcSeconds = records.get(idx)[0];
+            final int totalSteps = (int) records.get(idx)[1];
+            final float totalKcal = (Float) extras.get(idx)[0];
+            final int totalDistMeters = (Integer) extras.get(idx)[1];
+
+            if (lastHourlyUtc == null) {
+                lastHourlyUtc = utcSeconds;
+                lastHourlySteps = totalSteps;
+                lastHourlyKcal = totalKcal;
+                lastHourlyDistM = totalDistMeters;
+                LOG.warn("LSBAND5 hourly baseline set: utc={} steps={}", utcSeconds, totalSteps);
+                continue;
+            }
+            if (utcSeconds <= lastHourlyUtc) {
+                continue; // older duplicate from a re-pushed burst
+            }
+
+            final long gap = utcSeconds - lastHourlyUtc;
+            final int deltaSteps = (int) (totalSteps - lastHourlySteps);
+            final int deltaKcal = Math.round((totalKcal - lastHourlyKcal) * 1000f);
+            final int deltaDistM = totalDistMeters - lastHourlyDistM;
+            lastHourlyUtc = utcSeconds;
+            lastHourlySteps = totalSteps;
+            lastHourlyKcal = totalKcal;
+            lastHourlyDistM = totalDistMeters;
+
+            if (deltaSteps < 0 || deltaKcal < 0 || deltaDistM < 0) {
+                // midnight rollover / band reset
+                LOG.warn("LSBAND5 hourly counter reset at utc={}, re-baselining", utcSeconds);
+                continue;
+            }
+            if (gap > HOURLY_SNAPSHOT_MAX_GAP_SECONDS) {
+                LOG.warn("LSBAND5 hourly gap too large ({}s) at utc={}, skipping increment", gap, utcSeconds);
+                continue;
+            }
+            if (deltaSteps == 0 && deltaKcal == 0 && deltaDistM == 0) {
+                continue;
+            }
+            if (hourHasActivityCoverage(utcSeconds)) {
+                continue; // the realtime stream (or a previous gap fill) covers this hour
+            }
+
+            LOG.warn("LSBAND5 hourly gap fill utc={} steps={} kcal={} dist={}m",
+                    utcSeconds, deltaSteps, String.format("%.1f", deltaKcal / 1000f), deltaDistM);
+            final LSBand5ActivitySample sample = new LSBand5ActivitySample();
+            sample.setTimestamp((int) utcSeconds);
+            sample.setSteps(deltaSteps);
+            sample.setDistanceCm(deltaDistM * 100); // protocol distance is meters
+            sample.setActiveCalories(deltaKcal); // already in calories
+            sample.setRawKind(ActivityKind.ACTIVITY.getCode());
+            sample.setRawIntensity(deltaSteps);
+            sample.setHeartRate(ActivitySample.NOT_MEASURED);
+            samples.add(sample);
+        }
+        if (!samples.isEmpty()) {
+            persistSamples(samples);
+        }
+    }
+
+    /**
+     * True when the hour ending at utcSeconds already has a stored sample with
+     * steps &gt; 0 — realtime 0x51 coverage or a previously stored gap fill.
+     * On DB errors assume covered (fail safe: never risk double counting).
+     */
+    private boolean hourHasActivityCoverage(final long utcSeconds) {
+        try (DBHandler db = GBApplication.acquireDB()) {
+            final LSBand5SampleProvider provider =
+                    new LSBand5SampleProvider(getDevice(), db.getDaoSession());
+            final java.util.List<LSBand5ActivitySample> inHour =
+                    provider.getAllActivitySamples(
+                            (int) Math.max(0, utcSeconds - 3600 + 1), (int) utcSeconds);
+            for (final LSBand5ActivitySample s : inHour) {
+                if (s.getSteps() > 0) {
+                    return true;
+                }
+            }
+        } catch (final Exception e) {
+            LOG.warn("LSBAND5 hourly coverage check failed, assuming covered", e);
+            return true;
+        }
+        return false;
     }
 
     private static int countMeasurementRecords(final byte[] payload) {
@@ -675,14 +809,39 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     }
 
     /**
-     * Official getPedometerUserInfoByte(getDefaultPedometerUserInfo()): 28 bytes.
-     * [0]=0x50, [1..4]=unix ts, [5..8]=weight 70.0f (0x428C0000 BE),
-     * [9..12]=height 1.75f (0x3FC00000 BE), [13]=target STEP(1),
-     * [14..17]=weekly step target 100000 (0x000186A0 BE), [18..21]=0 (clearData=0),
-     * [22]=0, [23]=heart rate detect enabled(1), [24..27]=detect disable window 08:00-22:00.
+     * Official getPedometerUserInfoByte(...): 28 bytes.
+     * [0]=0x50, [1..4]=unix ts, [5..8]=weight float kg BE (official clamps 5..300),
+     * [9..12]=height float m BE (clamped 0.5..3.0), [13]=target STEP(1),
+     * [14..17]=weekly step target BE, [18..21]=0 (clearData=0),
+     * [22]=0, [23]=heart rate detect enable, [24..27]=detect disable window 08:00-22:00.
+     *
+     * <p>Weight, height and the step goal come from the Gadgetbridge user profile
+     * instead of the official app's hardcoded defaults (70 kg / 1.75 m / 100000
+     * weekly steps), so the band's calorie and distance estimates are based on
+     * what the user actually entered. The band's own weekly goal semantics is
+     * approximated as 7 × the GB daily step goal. Gender / age are not part of
+     * this frame, so they cannot be forwarded.</p>
      */
     private static byte[] buildUserInfoCommand() {
         final long timestampSeconds = System.currentTimeMillis() / 1000L;
+
+        final ActivityUser user = new ActivityUser();
+        float weightKg = user.getWeightKg();
+        if (weightKg <= 0f) {
+            weightKg = 70f; // official default when the profile has no weight
+        }
+        weightKg = Math.max(5f, Math.min(300f, weightKg));
+        float heightM = user.getHeightCm() / 100f;
+        if (heightM <= 0f) {
+            heightM = 1.75f;
+        }
+        heightM = Math.max(0.5f, Math.min(3.0f, heightM));
+        long weeklyStepsGoal = (long) user.getStepsGoal() * 7L;
+        if (weeklyStepsGoal <= 0) {
+            weeklyStepsGoal = 100000L;
+        }
+        LOG.warn("LSBAND5 user info from GB profile: weight={}kg height={}m weeklyGoal={}",
+                weightKg, heightM, weeklyStepsGoal);
 
         final ByteArrayOutputStream payload = new ByteArrayOutputStream(28);
         payload.write(0x50);
@@ -690,34 +849,33 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         payload.write((int) (timestampSeconds >>> 16) & 0xff);
         payload.write((int) (timestampSeconds >>> 8) & 0xff);
         payload.write((int) timestampSeconds & 0xff);
-        // weight 70.0f, IEEE-754 big endian
-        payload.write(0x42);
-        payload.write(0x8C);
-        payload.write(0x00);
-        payload.write(0x00);
-        // height 1.75f, IEEE-754 big endian
-        payload.write(0x3F);
-        payload.write(0xC0);
-        payload.write(0x00);
-        payload.write(0x00);
+        writeFloatBE(payload, weightKg);
+        writeFloatBE(payload, heightM);
         // target state STEP
         payload.write(0x01);
-        // weekly step target 100000
-        payload.write(0x00);
-        payload.write(0x01);
-        payload.write(0x86);
-        payload.write(0xA0);
+        payload.write((int) (weeklyStepsGoal >>> 24) & 0xff);
+        payload.write((int) (weeklyStepsGoal >>> 16) & 0xff);
+        payload.write((int) (weeklyStepsGoal >>> 8) & 0xff);
+        payload.write((int) weeklyStepsGoal & 0xff);
         payload.write(0x00);
         payload.write(0x00);
         payload.write(0x00);
         payload.write(0x00); // clearData = 0
         payload.write(0x00);
-        payload.write(0x01); // heart rate detection enabled
+        payload.write(0x01); // heart rate detection enabled (value does not power the sensor)
         payload.write(0x08); // disable start 08:00
         payload.write(0x00);
         payload.write(0x16); // disable end 22:00
         payload.write(0x00);
         return payload.toByteArray();
+    }
+
+    private static void writeFloatBE(final ByteArrayOutputStream out, final float value) {
+        final int bits = Float.floatToIntBits(value);
+        out.write((bits >>> 24) & 0xff);
+        out.write((bits >>> 16) & 0xff);
+        out.write((bits >>> 8) & 0xff);
+        out.write(bits & 0xff);
     }
 
     private void sendAuthResponse(final byte[] packetSerial, final byte[] commandVersion) {
