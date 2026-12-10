@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import nodomain.freeyourgadget.gadgetbridge.GBApplication;
+import nodomain.freeyourgadget.gadgetbridge.GB;
 import nodomain.freeyourgadget.gadgetbridge.database.DBHandler;
 import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
 import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventBatteryInfo;
@@ -304,45 +305,27 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             handleRealtimeActivity(payload);
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else if (cmd == 0x52) {
-            // Periodic status push (~5 min):
-            //   52 | utc(4) | battery%(1) | ???(4, observed 00 00 00 01) | heartRate(1)
+            // Periodic sleep/status push (~5 min, official upZippingData pattern):
+            //   52 | utc(4) | battery%(1) | 00 00 00 | sleepFlag?(1) | value(1)
             // Verified overnight: byte after utc stays constant at 60 (matches the
-            // band screen showing ~2/3 battery) while the last byte moves 0-99
-            // with activity = heart rate.
-            handleStatusPush(payload);
+            // band screen showing ~2/3 battery). The last byte moves 0-38 during
+            // sleep and 84-99 while active — it is the sleep/movement raw value
+            // (PedometerSleepData.addSleeps) that Lifesense uploads to its cloud
+            // verbatim; the heart-rate sensor was OFF, so it is NOT heart rate.
+            // Local semantics are unknown, so we only emit the battery event.
+            final long utcSeconds = u32be(payload, 1) & 0xffffffffL;
+            final int batteryPercent = payload[5] & 0xff;
+            final int sleepValue = payload[payload.length - 1] & 0xff;
+            LOG.warn("LSBAND5 status push utc={} battery={} sleepValue={}",
+                    utcSeconds, batteryPercent, sleepValue);
+            if (batteryPercent >= 0 && batteryPercent <= 100) {
+                final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
+                batteryEvent.level = batteryPercent;
+                handleGBDeviceEvent(batteryEvent);
+            }
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else {
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
-        }
-    }
-
-    /** Battery + sleeping heart rate from the 0x52 status push. */
-    private void handleStatusPush(final byte[] payload) {
-        if (payload.length < 11) {
-            return;
-        }
-        final long utcSeconds = u32be(payload, 1) & 0xffffffffL;
-        final int batteryPercent = payload[5] & 0xff;
-        final int heartRate = payload[payload.length - 1] & 0xff;
-
-        if (batteryPercent >= 0 && batteryPercent <= 100) {
-            LOG.warn("LSBAND5 status push utc={} battery={}%", utcSeconds, batteryPercent);
-            final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
-            batteryEvent.level = batteryPercent;
-            handleGBDeviceEvent(batteryEvent);
-        }
-
-        if (heartRate > 0 && heartRate <= 220) {
-            LOG.warn("LSBAND5 status push heartRate={}", heartRate);
-            final LSBand5ActivitySample sample = new LSBand5ActivitySample();
-            sample.setTimestamp((int) utcSeconds);
-            sample.setSteps(0);
-            sample.setDistanceCm(0);
-            sample.setActiveCalories(0);
-            sample.setRawKind(ActivityKind.ACTIVITY.getCode());
-            sample.setRawIntensity(0);
-            sample.setHeartRate(heartRate);
-            persistSamples(java.util.Collections.singletonList(sample));
         }
     }
 
@@ -496,7 +479,11 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             LOG.warn("LSBAND5 stored {} new activity samples", fresh.size());
         } catch (final Exception e) {
             LOG.error("LSBAND5 failed to store activity samples", e);
+            return;
         }
+        // Signal new data so the dashboard card refreshes and Health Connect
+        // auto-sync (if enabled) picks the samples up with its debounce.
+        GB.signalActivityDataFinish(getDevice());
     }
 
     private static int u24be(final byte[] b, final int o) {
