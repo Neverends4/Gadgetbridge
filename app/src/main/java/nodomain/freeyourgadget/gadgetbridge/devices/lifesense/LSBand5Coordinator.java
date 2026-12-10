@@ -102,6 +102,13 @@ public class LSBand5Coordinator extends GenericHeartRateCoordinator {
     }
 
     @Override
+    public boolean supportsSleepMeasurement(@NonNull final GBDevice device) {
+        // Sleep stages derived from the 0x52 movement values; the sleep session
+        // is auto-segmented by DefaultSleepSessionProvider from the samples.
+        return true;
+    }
+
+    @Override
     public SampleProvider<? extends ActivitySample> getSampleProvider(final GBDevice device, final DaoSession session) {
         return new LSBand5SampleProvider(device, session);
     }

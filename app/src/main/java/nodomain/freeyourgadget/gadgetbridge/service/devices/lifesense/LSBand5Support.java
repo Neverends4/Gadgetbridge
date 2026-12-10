@@ -306,27 +306,67 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else if (cmd == 0x52) {
             // Periodic sleep/status push (~5 min, official upZippingData pattern):
-            //   52 | utc(4) | battery%(1) | 00 00 00 | sleepFlag?(1) | value(1)
+            //   52 | utc(4) | battery%(1) | 00 00 00 | ?(1) | sleepValue(1)
             // Verified overnight: byte after utc stays constant at 60 (matches the
             // band screen showing ~2/3 battery). The last byte moves 0-38 during
             // sleep and 84-99 while active — it is the sleep/movement raw value
             // (PedometerSleepData.addSleeps) that Lifesense uploads to its cloud
             // verbatim; the heart-rate sensor was OFF, so it is NOT heart rate.
-            // Local semantics are unknown, so we only emit the battery event.
-            final long utcSeconds = u32be(payload, 1) & 0xffffffffL;
-            final int batteryPercent = payload[5] & 0xff;
-            final int sleepValue = payload[payload.length - 1] & 0xff;
-            LOG.warn("LSBAND5 status push utc={} battery={} sleepValue={}",
-                    utcSeconds, batteryPercent, sleepValue);
-            if (batteryPercent >= 0 && batteryPercent <= 100) {
-                final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
-                batteryEvent.level = batteryPercent;
-                handleGBDeviceEvent(batteryEvent);
-            }
+            //
+            // Thresholds calibrated against the user's own ground truth
+            // (asleep 23:45, woke 06:00 tossing, up 06:50): the value jumps to
+            // 58 exactly at 06:04 and to 96 at 06:49.
+            handleSleepPush(payload);
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else {
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         }
+    }
+
+    /** Battery event + sleep-stage sample from the 0x52 sleep push. */
+    private void handleSleepPush(final byte[] payload) {
+        if (payload.length < 11) {
+            return;
+        }
+        final long utcSeconds = u32be(payload, 1) & 0xffffffffL;
+        final int batteryPercent = payload[5] & 0xff;
+        final int sleepValue = payload[payload.length - 1] & 0xff;
+
+        if (batteryPercent >= 0 && batteryPercent <= 100) {
+            LOG.warn("LSBAND5 sleep push utc={} battery={} sleepValue={}",
+                    utcSeconds, batteryPercent, sleepValue);
+            final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
+            batteryEvent.level = batteryPercent;
+            handleGBDeviceEvent(batteryEvent);
+        }
+
+        final ActivityKind kind = classifySleepValue(sleepValue);
+        final LSBand5ActivitySample sample = new LSBand5ActivitySample();
+        sample.setTimestamp((int) utcSeconds);
+        sample.setSteps(0);
+        sample.setDistanceCm(0);
+        sample.setActiveCalories(0);
+        sample.setRawKind(kind.getCode());
+        sample.setRawIntensity(sleepValue); // keep the raw movement value for reference
+        sample.setHeartRate(ActivitySample.NOT_MEASURED);
+        persistSamples(java.util.Collections.singletonList(sample));
+    }
+
+    /**
+     * Movement value (0-99) → sleep stage. Calibrated on one night of ground
+     * truth (see class docs); tune after a few more nights if needed.
+     */
+    private static ActivityKind classifySleepValue(final int v) {
+        if (v < 20) {
+            return ActivityKind.DEEP_SLEEP;
+        }
+        if (v < 50) {
+            return ActivityKind.LIGHT_SLEEP;
+        }
+        if (v <= 70) {
+            return ActivityKind.AWAKE_SLEEP;
+        }
+        return ActivityKind.ACTIVITY;
     }
 
     // Cumulative-totals baseline for the 0x51 realtime stream. The first record
@@ -458,7 +498,8 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 boolean duplicate = false;
                 for (final LSBand5ActivitySample e : existing) {
                     if (e.getSteps() == s.getSteps()
-                            && e.getHeartRate() == s.getHeartRate()) {
+                            && e.getHeartRate() == s.getHeartRate()
+                            && e.getRawKind() == s.getRawKind()) {
                         duplicate = true;
                         break;
                     }
