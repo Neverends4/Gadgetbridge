@@ -33,7 +33,13 @@ public class LSBand5SampleProvider extends AbstractSampleProvider<LSBand5Activit
 
     @Override
     public float normalizeIntensity(final int rawIntensity) {
-        return rawIntensity;
+        // The 24h chart's intensity axis is normalized to 0..1
+        // (SleepStagesChartData.MAX_INTENSITY). Our raw intensity is the number
+        // of steps per ~20 s realtime sample (or per spread minute): typical
+        // walking is 10-40, brisk walking up to ~60, running beyond. Dividing
+        // by 60 puts walking in the 0.2-0.7 band, comparable in visibility to
+        // the fixed sleep-stage heights (0.10-0.25).
+        return rawIntensity / 60.0f;
     }
 
     @Override

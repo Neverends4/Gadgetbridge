@@ -21,6 +21,7 @@ import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventBatteryInf
 import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventVersionInfo;
 import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5Constants;
 import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5SampleProvider;
+import nodomain.freeyourgadget.gadgetbridge.entities.BatteryLevelDao;
 import nodomain.freeyourgadget.gadgetbridge.entities.DaoSession;
 import nodomain.freeyourgadget.gadgetbridge.entities.Device;
 import nodomain.freeyourgadget.gadgetbridge.entities.LSBand5ActivitySample;
@@ -111,6 +112,8 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         // after every reconnect so stale daytime stillness is not backfilled.
         pendingSleep.clear();
         sleepConfirmed = false;
+
+        purgeBogusBatterySamples();
 
         deviceInfoProfile.requestDeviceInfo(builder);
 
@@ -421,7 +424,11 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         sample.setDistanceCm(0);
         sample.setActiveCalories(0);
         sample.setRawKind(kind.getCode());
-        sample.setRawIntensity(sleepValue); // keep the raw movement value for reference
+        // Official convention: sleep-stage samples carry intensity NOT_MEASURED
+        // so the charts render them at their fixed stage heights (deep 0.10 /
+        // light 0.15 / awake 0.25 on the normalized axis). Storing the raw
+        // movement value here would break the chart scale.
+        sample.setRawIntensity(ActivitySample.NOT_MEASURED);
         sample.setHeartRate(ActivitySample.NOT_MEASURED);
         return sample;
     }
@@ -467,6 +474,36 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     private static final long HOURLY_SNAPSHOT_MAX_GAP_SECONDS = 7200;
     /** Below this many steps an hourly increment stays a single end-of-hour sample. */
     private static final int GAP_SPREAD_MIN_STEPS = 60;
+
+    /**
+     * One-time cleanup: every battery event published before 2026-12-10 09:53 CST
+     * (version 273) came from the 270-era misparse, which stored the 0x52
+     * movement value as the battery percentage (0-38 at night, 84-99 by day).
+     * The correct level (payload byte 5, currently a steady 60%) only started
+     * with 273. This purges those bogus rows so the battery chart makes sense.
+     */
+    private static final int BOGUS_BATTERY_CUTOFF_UTC = 1796866412; // 2026-12-10 09:53:32 CST
+    private static final String PREF_BOGUS_BATTERY_PURGED = "lifesense_bogus_battery_purged";
+
+    private void purgeBogusBatterySamples() {
+        final SharedPreferences prefs =
+                GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress());
+        if (prefs.getBoolean(PREF_BOGUS_BATTERY_PURGED, false)) {
+            return;
+        }
+        try (DBHandler db = GBApplication.acquireDB()) {
+            final DaoSession session = db.getDaoSession();
+            final Device device = DBHelper.getDevice(getDevice(), session);
+            final int deleted = session.getBatteryLevelDao().queryBuilder()
+                    .where(BatteryLevelDao.Properties.DeviceId.eq(device.getId()),
+                            BatteryLevelDao.Properties.Timestamp.lt(BOGUS_BATTERY_CUTOFF_UTC))
+                    .buildDelete().executeDeleteWithoutDetachingEntities();
+            prefs.edit().putBoolean(PREF_BOGUS_BATTERY_PURGED, true).apply();
+            LOG.warn("LSBAND5 purged {} bogus battery samples (270-era movement misparse)", deleted);
+        } catch (final Exception e) {
+            LOG.warn("LSBAND5 battery purge failed, will retry on next connect", e);
+        }
+    }
     private Long lastHourlyUtc;
     private long lastHourlySteps;
     private float lastHourlyKcal;
