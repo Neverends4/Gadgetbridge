@@ -104,7 +104,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         baseTotalSteps = null;
         baseTotalKcal = null;
         baseTotalDistMeters = null;
-        lastStoredLoaded = false;
+        lastRealtimeUtc = 0;
 
         deviceInfoProfile.requestDeviceInfo(builder);
 
@@ -304,8 +304,11 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             handleRealtimeActivity(payload);
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else if (cmd == 0x52) {
-            // Periodic status push (~5 min). Last byte tracks the battery
-            // percentage (observed 0x61-0x63 = 97-99% at ~3.94V).
+            // Periodic status push (~5 min):
+            //   52 | utc(4) | battery%(1) | ???(4, observed 00 00 00 01) | heartRate(1)
+            // Verified overnight: byte after utc stays constant at 60 (matches the
+            // band screen showing ~2/3 battery) while the last byte moves 0-99
+            // with activity = heart rate.
             handleStatusPush(payload);
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else {
@@ -313,20 +316,34 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
     }
 
-    /** Extract the battery percentage from the 0x52 status push. */
+    /** Battery + sleeping heart rate from the 0x52 status push. */
     private void handleStatusPush(final byte[] payload) {
-        if (payload.length < 2) {
+        if (payload.length < 11) {
             return;
         }
-        final int batteryPercent = payload[payload.length - 1] & 0xff;
-        if (batteryPercent > 100) {
-            LOG.warn("LSBAND5 status push battery value out of range: {}", batteryPercent);
-            return;
+        final long utcSeconds = u32be(payload, 1) & 0xffffffffL;
+        final int batteryPercent = payload[5] & 0xff;
+        final int heartRate = payload[payload.length - 1] & 0xff;
+
+        if (batteryPercent >= 0 && batteryPercent <= 100) {
+            LOG.warn("LSBAND5 status push utc={} battery={}%", utcSeconds, batteryPercent);
+            final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
+            batteryEvent.level = batteryPercent;
+            handleGBDeviceEvent(batteryEvent);
         }
-        LOG.warn("LSBAND5 status push battery={}%", batteryPercent);
-        final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
-        batteryEvent.level = batteryPercent;
-        handleGBDeviceEvent(batteryEvent);
+
+        if (heartRate > 0 && heartRate <= 220) {
+            LOG.warn("LSBAND5 status push heartRate={}", heartRate);
+            final LSBand5ActivitySample sample = new LSBand5ActivitySample();
+            sample.setTimestamp((int) utcSeconds);
+            sample.setSteps(0);
+            sample.setDistanceCm(0);
+            sample.setActiveCalories(0);
+            sample.setRawKind(ActivityKind.ACTIVITY.getCode());
+            sample.setRawIntensity(0);
+            sample.setHeartRate(heartRate);
+            persistSamples(java.util.Collections.singletonList(sample));
+        }
     }
 
     // Cumulative-totals baseline for the 0x51 realtime stream. The first record
@@ -334,15 +351,24 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     private Long baseTotalSteps;
     private Float baseTotalKcal;
     private Integer baseTotalDistMeters;
+    private long lastRealtimeUtc;
 
     /**
      * 0x51 realtime records use the same 19-byte "pedometerMeasurementPerTime"
      * layout, but the values are running day totals. Difference them into
      * per-interval samples so the charts show actual movement.
+     *
+     * <p>Records can arrive out of order: at midnight the band first pushes the
+     * new day's zeroed record and then the previous day's final daily total.
+     * Sorting by utc fixes the order, so the daily total is differenced against
+     * the previous baseline (yielding the correct overnight increment) before
+     * the zeroed record resets the baseline for the new day.</p>
      */
     private void handleRealtimeActivity(final byte[] payload) {
         final int recordCount = countMeasurementRecords(payload);
         final List<LSBand5ActivitySample> samples = new ArrayList<>();
+        final List<long[]> records = new ArrayList<>(); // {utc, totalSteps}
+        final List<Object[]> extras = new ArrayList<>(); // {totalKcal, totalDistMeters}
         for (int i = 0; i < recordCount; i++) {
             final int o = 1 + i * 19; // skip command byte
             if (o + 19 > payload.length) {
@@ -352,6 +378,21 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             final long utcSeconds = u32be(payload, o + 3) & 0xffffffffL;
             final float totalKcal = lFloat(payload, o + 9);
             final int totalDistMeters = u16be(payload, o + 15);
+            records.add(new long[]{utcSeconds, totalSteps});
+            extras.add(new Object[]{totalKcal, totalDistMeters});
+        }
+        // sort by utc ascending
+        final Integer[] order = new Integer[records.size()];
+        for (int i = 0; i < order.length; i++) {
+            order[i] = i;
+        }
+        java.util.Arrays.sort(order, (a, b) -> Long.compare(records.get(a)[0], records.get(b)[0]));
+
+        for (final int idx : order) {
+            final long utcSeconds = records.get(idx)[0];
+            final int totalSteps = (int) records.get(idx)[1];
+            final float totalKcal = (Float) extras.get(idx)[0];
+            final int totalDistMeters = (Integer) extras.get(idx)[1];
 
             LOG.warn("LSBAND5 realtime activity utc={} totalSteps={} totalKcal={} totalDist={}m",
                     utcSeconds, totalSteps, String.format("%.1f", totalKcal), totalDistMeters);
@@ -361,8 +402,15 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 baseTotalSteps = (long) totalSteps;
                 baseTotalKcal = totalKcal;
                 baseTotalDistMeters = totalDistMeters;
+                lastRealtimeUtc = utcSeconds;
                 LOG.warn("LSBAND5 realtime baseline set: steps={} kcal={} dist={}",
                         totalSteps, String.format("%.1f", totalKcal), totalDistMeters);
+                continue;
+            }
+
+            if (utcSeconds <= lastRealtimeUtc) {
+                // Re-sent / backfilled record already covered by the baseline.
+                LOG.warn("LSBAND5 realtime record out of order or duplicate (utc={}), skipping", utcSeconds);
                 continue;
             }
 
@@ -376,15 +424,18 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 baseTotalSteps = (long) totalSteps;
                 baseTotalKcal = totalKcal;
                 baseTotalDistMeters = totalDistMeters;
+                lastRealtimeUtc = utcSeconds;
                 continue;
             }
-            if (deltaSteps == 0 && deltaKcal == 0 && deltaDistM == 0) {
-                continue; // nothing changed
-            }
 
+            lastRealtimeUtc = utcSeconds;
             baseTotalSteps = (long) totalSteps;
             baseTotalKcal = totalKcal;
             baseTotalDistMeters = totalDistMeters;
+
+            if (deltaSteps == 0 && deltaKcal == 0 && deltaDistM == 0) {
+                continue; // nothing changed
+            }
 
             final LSBand5ActivitySample sample = new LSBand5ActivitySample();
             sample.setTimestamp((int) utcSeconds);
@@ -407,50 +458,41 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         return dataLen / 19;
     }
 
-    private long lastStoredUtcSeconds = Long.MIN_VALUE;
-    private boolean lastStoredLoaded = false;
-
     private void persistSamples(final List<LSBand5ActivitySample> samples) {
-        // The band re-pushes its whole history on every connection, so keep only
-        // records newer than what is already stored.
-        if (!lastStoredLoaded) {
-            try (DBHandler db = GBApplication.acquireDB()) {
-                final LSBand5SampleProvider p = new LSBand5SampleProvider(getDevice(), db.getDaoSession());
-                final java.util.List<LSBand5ActivitySample> existing =
-                        p.getAllActivitySamples(0, Integer.MAX_VALUE);
-                if (!existing.isEmpty()) {
-                    lastStoredUtcSeconds = existing.get(existing.size() - 1).getTimestamp();
-                }
-            } catch (final Exception e) {
-                LOG.warn("LSBAND5 could not load stored samples for dedup", e);
-            }
-            lastStoredLoaded = true;
-            LOG.warn("LSBAND5 dedup baseline: {}", lastStoredUtcSeconds);
-        }
+        // Dedup by exact timestamp: heart-rate samples (0x52) interleave with
+        // activity samples (0x51) and may have earlier utc values, so a
+        // "newer than last" baseline would wrongly drop them.
         final List<LSBand5ActivitySample> fresh = new ArrayList<>();
-        for (final LSBand5ActivitySample s : samples) {
-            if (s.getTimestamp() > lastStoredUtcSeconds) {
-                fresh.add(s);
-            }
-        }
-        if (fresh.isEmpty()) {
-            LOG.warn("LSBAND5 all {} samples already stored, skipping", samples.size());
-            return;
-        }
         try (DBHandler db = GBApplication.acquireDB()) {
             final DaoSession session = db.getDaoSession();
             final LSBand5SampleProvider provider =
                     new LSBand5SampleProvider(getDevice(), session);
             final Device device = DBHelper.getDevice(getDevice(), session);
             final User user = DBHelper.getUser(session);
-            for (final LSBand5ActivitySample sample : fresh) {
-                sample.setDeviceId(device.getId());
-                sample.setUserId(user.getId());
-                sample.setProvider(provider);
+            for (final LSBand5ActivitySample s : samples) {
+                final java.util.List<LSBand5ActivitySample> existing =
+                        provider.getAllActivitySamples(s.getTimestamp(), s.getTimestamp());
+                boolean duplicate = false;
+                for (final LSBand5ActivitySample e : existing) {
+                    if (e.getSteps() == s.getSteps()
+                            && e.getHeartRate() == s.getHeartRate()) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) {
+                    continue;
+                }
+                s.setDeviceId(device.getId());
+                s.setUserId(user.getId());
+                s.setProvider(provider);
+                fresh.add(s);
+            }
+            if (fresh.isEmpty()) {
+                LOG.warn("LSBAND5 all {} samples already stored, skipping", samples.size());
+                return;
             }
             provider.addGBActivitySamples(fresh);
-            lastStoredUtcSeconds = Math.max(lastStoredUtcSeconds,
-                    fresh.get(fresh.size() - 1).getTimestamp());
             LOG.warn("LSBAND5 stored {} new activity samples", fresh.size());
         } catch (final Exception e) {
             LOG.error("LSBAND5 failed to store activity samples", e);
