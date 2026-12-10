@@ -3,6 +3,7 @@ package nodomain.freeyourgadget.gadgetbridge.service.devices.lifesense;
 import android.bluetooth.BluetoothGatt;
 import android.bluetooth.BluetoothGattCharacteristic;
 import android.content.Intent;
+import android.content.SharedPreferences;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -494,12 +495,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         try (DBHandler db = GBApplication.acquireDB()) {
             final DaoSession session = db.getDaoSession();
             final Device device = DBHelper.getDevice(getDevice(), session);
-            final int deleted = session.getBatteryLevelDao().queryBuilder()
+            session.getBatteryLevelDao().queryBuilder()
                     .where(BatteryLevelDao.Properties.DeviceId.eq(device.getId()),
                             BatteryLevelDao.Properties.Timestamp.lt(BOGUS_BATTERY_CUTOFF_UTC))
                     .buildDelete().executeDeleteWithoutDetachingEntities();
             prefs.edit().putBoolean(PREF_BOGUS_BATTERY_PURGED, true).apply();
-            LOG.warn("LSBAND5 purged {} bogus battery samples (270-era movement misparse)", deleted);
+            LOG.warn("LSBAND5 purged bogus battery samples (270-era movement misparse)");
         } catch (final Exception e) {
             LOG.warn("LSBAND5 battery purge failed, will retry on next connect", e);
         }
