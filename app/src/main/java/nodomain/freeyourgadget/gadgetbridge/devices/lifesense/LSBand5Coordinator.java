@@ -109,6 +109,20 @@ public class LSBand5Coordinator extends GenericHeartRateCoordinator {
     }
 
     @Override
+    public boolean supportsActiveCalories(@NonNull final GBDevice device) {
+        // Active calories are differenced from the 0x51 realtime totals and
+        // stored per sample; required for ActiveCaloriesSyncer to run.
+        return true;
+    }
+
+    @Override
+    public boolean supportsActivityDistance(@NonNull final GBDevice device) {
+        // Distance is differenced from the 0x51 realtime totals; required for
+        // DistanceSyncer to run.
+        return true;
+    }
+
+    @Override
     public SampleProvider<? extends ActivitySample> getSampleProvider(final GBDevice device, final DaoSession session) {
         return new LSBand5SampleProvider(device, session);
     }
