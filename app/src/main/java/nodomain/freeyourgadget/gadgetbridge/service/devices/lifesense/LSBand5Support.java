@@ -106,6 +106,10 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         baseTotalKcal = null;
         baseTotalDistMeters = null;
         lastRealtimeUtc = 0;
+        // Sleep confirmation is per-session: require a fresh confirmation window
+        // after every reconnect so stale daytime stillness is not backfilled.
+        pendingSleep.clear();
+        sleepConfirmed = false;
 
         deviceInfoProfile.requestDeviceInfo(builder);
 
@@ -323,7 +327,22 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
     }
 
-    /** Battery event + sleep-stage sample from the 0x52 sleep push. */
+    /**
+     * Sleep detection with a confirmation window: the band only gives a
+     * movement value every ~5 minutes, and brief daytime stillness (sitting,
+     * standing in line) produces low values too. A single low value must NOT
+     * become a sleep sample. Instead:
+     *
+     * - Before sleep is confirmed: low values (<= SLEEP_MAX_VALUE) are only
+     *   buffered. After 3 consecutive low values (~15 min of stillness) sleep
+     *   is confirmed and the buffered samples are classified and stored.
+     *   Any high value (> SLEEP_MAX_VALUE) before confirmation flushes the
+     *   buffer — the "rest" was just sitting still.
+     * - While sleep is confirmed: every value is stored with its stage. A high
+     *   value marks ACTIVITY (the segmenter treats it as an awake phase) and
+     *   ends the confirmed period, so the next sleep (e.g. a real nap) needs
+     *   its own 3-low-value confirmation again.
+     */
     private void handleSleepPush(final byte[] payload) {
         if (payload.length < 11) {
             return;
@@ -333,14 +352,63 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         final int sleepValue = payload[payload.length - 1] & 0xff;
 
         if (batteryPercent >= 0 && batteryPercent <= 100) {
-            LOG.warn("LSBAND5 sleep push utc={} battery={} sleepValue={}",
-                    utcSeconds, batteryPercent, sleepValue);
+            LOG.warn("LSBAND5 sleep push utc={} battery={} sleepValue={} confirmed={}",
+                    utcSeconds, batteryPercent, sleepValue, sleepConfirmed);
             final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
             batteryEvent.level = batteryPercent;
             handleGBDeviceEvent(batteryEvent);
         }
 
-        final ActivityKind kind = classifySleepValue(sleepValue);
+        if (sleepConfirmed) {
+            final ActivityKind kind = classifySleepValue(sleepValue);
+            persistSamples(java.util.Collections.singletonList(
+                    buildSleepSample(utcSeconds, sleepValue, kind)));
+            if (sleepValue > SLEEP_MAX_VALUE) {
+                // Movement burst ends the confirmed sleep period; the segmenter
+                // closes the session once the awake phase exceeds its limit.
+                LOG.warn("LSBAND5 sleep period ended (movement {})", sleepValue);
+                sleepConfirmed = false;
+            }
+            return;
+        }
+
+        if (sleepValue > SLEEP_MAX_VALUE) {
+            if (!pendingSleep.isEmpty()) {
+                LOG.warn("LSBAND5 sleep candidate flushed ({} pending, movement {})",
+                        pendingSleep.size(), sleepValue);
+                pendingSleep.clear();
+            }
+            return;
+        }
+
+        // Low value: buffer it and check the confirmation window.
+        if (!pendingSleep.isEmpty()) {
+            final long lastUtc = pendingSleep.get(pendingSleep.size() - 1)[0];
+            if (utcSeconds - lastUtc > SLEEP_CONFIRM_WINDOW_SECONDS) {
+                // Stale buffer (band was away / big gap): restart the window.
+                LOG.warn("LSBAND5 sleep buffer stale, restarting window");
+                pendingSleep.clear();
+            }
+        }
+        pendingSleep.add(new long[]{utcSeconds, sleepValue});
+        if (pendingSleep.size() < SLEEP_CONFIRM_SAMPLES) {
+            return;
+        }
+        // 3 consecutive low values within the window -> asleep. Backfill.
+        LOG.warn("LSBAND5 sleep confirmed after {} low samples, backfilling",
+                pendingSleep.size());
+        final List<LSBand5ActivitySample> backfill = new ArrayList<>();
+        for (final long[] p : pendingSleep) {
+            backfill.add(buildSleepSample(p[0], (int) p[1], classifySleepValue((int) p[1])));
+        }
+        pendingSleep.clear();
+        sleepConfirmed = true;
+        persistSamples(backfill);
+    }
+
+    private static LSBand5ActivitySample buildSleepSample(final long utcSeconds,
+                                                          final int sleepValue,
+                                                          final ActivityKind kind) {
         final LSBand5ActivitySample sample = new LSBand5ActivitySample();
         sample.setTimestamp((int) utcSeconds);
         sample.setSteps(0);
@@ -349,7 +417,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         sample.setRawKind(kind.getCode());
         sample.setRawIntensity(sleepValue); // keep the raw movement value for reference
         sample.setHeartRate(ActivitySample.NOT_MEASURED);
-        persistSamples(java.util.Collections.singletonList(sample));
+        return sample;
     }
 
     /**
@@ -368,6 +436,17 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
         return ActivityKind.ACTIVITY;
     }
+
+    // --- 0x52 sleep confirmation state ---
+    // A movement value <= SLEEP_MAX_VALUE counts as a stillness candidate.
+    // SLEEP_CONFIRM_SAMPLES consecutive low values within
+    // SLEEP_CONFIRM_WINDOW_SECONDS confirm sleep; pending samples are then
+    // backfilled. See handleSleepPush().
+    private static final int SLEEP_MAX_VALUE = 70;
+    private static final int SLEEP_CONFIRM_SAMPLES = 3;          // ~15 min at 5 min cadence
+    private static final long SLEEP_CONFIRM_WINDOW_SECONDS = 60 * 20; // tolerate missed pushes
+    private final List<long[]> pendingSleep = new ArrayList<>(); // {utcSeconds, sleepValue}
+    private boolean sleepConfirmed = false;
 
     // Cumulative-totals baseline for the 0x51 realtime stream. The first record
     // of a session only establishes the baseline; increments are derived from it.
