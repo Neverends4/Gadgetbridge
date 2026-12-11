@@ -77,7 +77,8 @@ object HealthConnectPermissionManager {
                 HealthPermission.getWritePermission(HeartRateRecord::class),
                 HealthPermission.getWritePermission(ExerciseSessionRecord::class),
                 HealthPermission.getWritePermission(TotalCaloriesBurnedRecord::class),
-                HealthPermission.getWritePermission(DistanceRecord::class)
+                HealthPermission.getWritePermission(DistanceRecord::class),
+                HealthPermission.getWritePermission(SpeedRecord::class)
             )
             HealthConnectDataType.SLEEP -> setOf(HealthPermission.getWritePermission(SleepSessionRecord::class))
             HealthConnectDataType.VO2MAX -> setOf(HealthPermission.getWritePermission(Vo2MaxRecord::class))
