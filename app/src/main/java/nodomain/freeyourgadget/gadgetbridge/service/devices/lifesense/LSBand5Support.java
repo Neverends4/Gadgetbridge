@@ -768,7 +768,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                     GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress());
             prefs.edit()
                     .putLong(PREF_HOURLY_UTC, lastHourlyUtc)
-                    .putInt(PREF_HOURLY_STEPS, lastHourlySteps)
+                    .putInt(PREF_HOURLY_STEPS, (int) lastHourlySteps)
                     .putFloat(PREF_HOURLY_KCAL, lastHourlyKcal)
                     .putInt(PREF_HOURLY_DIST, lastHourlyDistM)
                     .apply();
