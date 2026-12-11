@@ -60,12 +60,13 @@ internal object SpeedSyncer : AbstractActivitySampleSyncer<SpeedRecord>() {
 
         val startTs = endTs.minus(1, ChronoUnit.MINUTES)
 
+        // HC SDK 1.1.0: Sample(time, velocity) — the time marks the minute start.
         return SpeedRecord(
             startTs,
             offset,
             endTs,
             offset,
-            listOf(SpeedRecord.Sample(startTs, endTs, Velocity.metersPerSecond(speedMps))),
+            listOf(SpeedRecord.Sample(startTs, Velocity.metersPerSecond(speedMps))),
             clientRecordMetadata(metadata, "speed", endTs.epochSecond, version)
         )
     }
