@@ -113,6 +113,10 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         // after every reconnect so stale daytime stillness is not backfilled.
         pendingSleep.clear();
         sleepConfirmed = false;
+        awakeRun = 0;
+        // The hourly baseline survives restarts: without it, every hour between
+        // the restart and the next snapshot would lose its increments.
+        restoreHourlyState();
 
         purgeBogusBatterySamples();
 
@@ -343,15 +347,17 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
      * standing in line) produces low values too. A single low value must NOT
      * become a sleep sample. Instead:
      *
-     * - Before sleep is confirmed: low values (<= SLEEP_MAX_VALUE) are only
-     *   buffered. After 3 consecutive low values (~15 min of stillness) sleep
-     *   is confirmed and the buffered samples are classified and stored.
-     *   Any high value (> SLEEP_MAX_VALUE) before confirmation flushes the
-     *   buffer — the "rest" was just sitting still.
-     * - While sleep is confirmed: every value is stored with its stage. A high
-     *   value marks ACTIVITY (the segmenter treats it as an awake phase) and
-     *   ends the confirmed period, so the next sleep (e.g. a real nap) needs
-     *   its own 3-low-value confirmation again.
+     * - Before sleep is confirmed: values within the SLEEP BAND
+     *   (&lt;= SLEEP_CONFIRM_MAX_VALUE) are only buffered. After
+     *   SLEEP_CONFIRM_SAMPLES consecutive in-band values (~30 min) sleep is
+     *   confirmed and the buffered samples are classified and stored. Any
+     *   value above the band (restless or active) flushes the buffer — the
+     *   "rest" was just sitting still.
+     * - While sleep is confirmed: every value is stored with its stage. Values
+     *   up to SLEEP_MAX_VALUE keep the period alive; a value above it marks
+     *   ACTIVITY and ends the confirmed period, and so does a long restless
+     *   stretch (see SLEEP_AWAKE_EXIT_SAMPLES), so the next sleep (e.g. a real
+     *   nap) needs its own confirmation again.
      */
     private void handleSleepPush(final byte[] payload) {
         if (payload.length < 11) {
@@ -378,11 +384,23 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 // closes the session once the awake phase exceeds its limit.
                 LOG.warn("LSBAND5 sleep period ended (movement {})", sleepValue);
                 sleepConfirmed = false;
+                awakeRun = 0;
+            } else if (sleepValue > SLEEP_CONFIRM_MAX_VALUE) {
+                // Restless-awake stretch (51-70): end the sleep period after
+                // SLEEP_AWAKE_EXIT_SAMPLES consecutive ones (~30 min).
+                awakeRun++;
+                if (awakeRun >= SLEEP_AWAKE_EXIT_SAMPLES) {
+                    LOG.warn("LSBAND5 sleep period ended after {} restless-awake samples", awakeRun);
+                    sleepConfirmed = false;
+                    awakeRun = 0;
+                }
+            } else {
+                awakeRun = 0;
             }
             return;
         }
 
-        if (sleepValue > SLEEP_MAX_VALUE) {
+        if (sleepValue > SLEEP_CONFIRM_MAX_VALUE) {
             if (!pendingSleep.isEmpty()) {
                 LOG.warn("LSBAND5 sleep candidate flushed ({} pending, movement {})",
                         pendingSleep.size(), sleepValue);
@@ -452,14 +470,20 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     }
 
     // --- 0x52 sleep confirmation state ---
-    // A movement value <= SLEEP_MAX_VALUE counts as a stillness candidate.
-    // SLEEP_CONFIRM_SAMPLES consecutive low values within
-    // SLEEP_CONFIRM_WINDOW_SECONDS confirm sleep; pending samples are then
-    // backfilled. See handleSleepPush().
+    // Confirmation requires SLEEP_CONFIRM_SAMPLES consecutive movement values
+    // ALL within the sleep band (<= SLEEP_CONFIRM_MAX_VALUE): lying in bed
+    // with a phone produces intermittent 40-70 values that rarely stay in the
+    // sleep band for 30 minutes, while falling asleep does. Once confirmed,
+    // values up to SLEEP_MAX_VALUE (70, the awake-lying band) keep the sleep
+    // period alive, but SLEEP_AWAKE_EXIT_SAMPLES consecutive awake-lying
+    // values end it, so long restless-but-awake stretches don't read as sleep.
     private static final int SLEEP_MAX_VALUE = 70;
-    private static final int SLEEP_CONFIRM_SAMPLES = 3;          // ~15 min at 5 min cadence
+    private static final int SLEEP_CONFIRM_MAX_VALUE = 50;
+    private static final int SLEEP_CONFIRM_SAMPLES = 6;          // ~30 min at 5 min cadence
+    private static final int SLEEP_AWAKE_EXIT_SAMPLES = 6;       // ~30 min of restless-awake ends sleep
     private static final long SLEEP_CONFIRM_WINDOW_SECONDS = 60 * 20; // tolerate missed pushes
     private final List<long[]> pendingSleep = new ArrayList<>(); // {utcSeconds, sleepValue}
+    private int awakeRun = 0;
     private boolean sleepConfirmed = false;
 
     // Cumulative-totals baseline for the 0x51 realtime stream. The first record
@@ -473,8 +497,6 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     // snapshots. Consecutive same-day snapshots differenced give hourly
     // increments, stored only for hours without realtime coverage.
     private static final long HOURLY_SNAPSHOT_MAX_GAP_SECONDS = 7200;
-    /** Below this many steps an hourly increment stays a single end-of-hour sample. */
-    private static final int GAP_SPREAD_MIN_STEPS = 60;
 
     /**
      * One-time cleanup: every battery event published before 2026-12-10 09:53 CST
@@ -614,8 +636,10 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
      * 0x57 hourly archive records use the same 19-byte layout; the values are
      * day-cumulative snapshots taken roughly every hour. Differencing
      * consecutive snapshots yields hourly increments. An increment is stored
-     * only when its hour has NO stored sample with steps &gt; 0 — i.e. the
-     * phone was disconnected and the 0x51 realtime stream covers nothing there.
+     * only the OWED remainder — the snapshot diff minus what the realtime
+     * stream already stored for that window — so partially covered hours
+     * (e.g. a disconnect mid-hour) still get their missing tail, while fully
+     * covered hours store nothing.
      *
      * <p>This fills past days with hourly-resolution history (reconnect bursts
      * re-push snapshots covering previous days) while connected periods keep
@@ -678,32 +702,48 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             if (deltaSteps < 0 || deltaKcal < 0 || deltaDistM < 0) {
                 // midnight rollover / band reset
                 LOG.warn("LSBAND5 hourly counter reset at utc={}, re-baselining", utcSeconds);
+                saveHourlyState();
                 continue;
             }
             if (gap > HOURLY_SNAPSHOT_MAX_GAP_SECONDS) {
                 LOG.warn("LSBAND5 hourly gap too large ({}s) at utc={}, skipping increment", gap, utcSeconds);
+                saveHourlyState();
                 continue;
             }
+            saveHourlyState();
+
             if (deltaSteps == 0 && deltaKcal == 0 && deltaDistM == 0) {
                 continue;
             }
 
-            final HourWindow hour = inspectHour(utcSeconds);
+            // Reconciliation: the snapshot diff covers (lastHourlyUtc, utcSeconds].
+            // Whatever the realtime stream already stored for that window must
+            // not be double counted, so store only the OWED remainder. The
+            // "covered up to the snapshot" check doubles as re-push dedup: once
+            // a fill sample exists at the hour end, re-diffed bursts skip.
+            final HourStats hour = inspectHour(utcSeconds);
+            if (hour.lastSampleUtc >= utcSeconds - 120) {
+                continue; // stored data reaches (almost) the snapshot — fully covered
+            }
             if (hour.hasSleepSamples) {
                 // Spreading steps into a sleeping hour would cut the sleep
                 // session apart (the segmenter truncates on steps>0). Night
                 // steps are tiny; dropping the fill is the safer choice.
-                LOG.warn("LSBAND5 hourly gap at utc={} contains sleep samples, skipping fill", utcSeconds);
+                LOG.warn("LSBAND5 hourly window at utc={} contains sleep samples, skipping fill", utcSeconds);
                 continue;
             }
-            if (hour.hasActivityCoverage) {
-                continue; // the realtime stream (or a previous gap fill) covers this hour
+
+            final int owedSteps = deltaSteps - hour.stepsSum;
+            final int owedKcal = deltaKcal - hour.kcalCalSum;
+            final int owedDistM = deltaDistM - hour.distMetersSum;
+            if (owedSteps <= 0) {
+                continue; // fully covered (or rounding overshoot)
             }
 
             final List<LSBand5ActivitySample> gapSamples =
-                    buildGapSamples(utcSeconds, deltaSteps, deltaKcal, deltaDistM);
-            LOG.warn("LSBAND5 hourly gap fill at utc={} steps={} kcal={} dist={}m -> {} sample(s)",
-                    utcSeconds, deltaSteps, String.format("%.1f", deltaKcal / 1000f), deltaDistM,
+                    buildGapSamples(hour.lastSampleUtc, utcSeconds, owedSteps, owedKcal, owedDistM);
+            LOG.warn("LSBAND5 hourly gap fill at utc={} owed steps={} kcal={} dist={}m -> {} sample(s)",
+                    utcSeconds, owedSteps, String.format("%.1f", owedKcal / 1000f), owedDistM,
                     gapSamples.size());
             samples.addAll(gapSamples);
         }
@@ -712,43 +752,89 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
     }
 
+    /** Persisted (per device) hourly baseline, so an app restart does not
+     *  silently drop the increments of every hour until the next snapshot. */
+    private static final String PREF_HOURLY_UTC = "lifesense_hourly_utc";
+    private static final String PREF_HOURLY_STEPS = "lifesense_hourly_steps";
+    private static final String PREF_HOURLY_KCAL = "lifesense_hourly_kcal";
+    private static final String PREF_HOURLY_DIST = "lifesense_hourly_dist";
+
+    private void saveHourlyState() {
+        if (lastHourlyUtc == null) {
+            return;
+        }
+        try {
+            final SharedPreferences prefs =
+                    GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress());
+            prefs.edit()
+                    .putLong(PREF_HOURLY_UTC, lastHourlyUtc)
+                    .putInt(PREF_HOURLY_STEPS, lastHourlySteps)
+                    .putFloat(PREF_HOURLY_KCAL, lastHourlyKcal)
+                    .putInt(PREF_HOURLY_DIST, lastHourlyDistM)
+                    .apply();
+        } catch (final Exception e) {
+            LOG.warn("LSBAND5 could not save hourly baseline", e);
+        }
+    }
+
+    private void restoreHourlyState() {
+        try {
+            final SharedPreferences prefs =
+                    GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress());
+            if (!prefs.contains(PREF_HOURLY_UTC)) {
+                return;
+            }
+            lastHourlyUtc = prefs.getLong(PREF_HOURLY_UTC, 0);
+            lastHourlySteps = prefs.getInt(PREF_HOURLY_STEPS, 0);
+            lastHourlyKcal = prefs.getFloat(PREF_HOURLY_KCAL, 0f);
+            lastHourlyDistM = prefs.getInt(PREF_HOURLY_DIST, 0);
+            LOG.warn("LSBAND5 hourly baseline restored: utc={} steps={}",
+                    lastHourlyUtc, lastHourlySteps);
+        } catch (final Exception e) {
+            LOG.warn("LSBAND5 could not restore hourly baseline", e);
+        }
+    }
+
     /**
      * Shape of a gap increment in HC:
      *
-     * - deltaSteps &lt; {@link #GAP_SPREAD_MIN_STEPS}: a single sample at the
-     *   hour's end. A 12-step "spike" in one minute is harmless, and the
-     *   coverage check (steps&gt;0) keeps re-pushes deduplicated.
-     * - otherwise: the increment is spread uniformly over the hour as 60
-     *   one-minute samples, so no HC consumer sees a per-hour end spike.
-     *   Integer remainders go to the FIRST minutes, keeping the per-hour sum
-     *   exactly equal to the delta for steps, calories and distance alike.
+     * - the uncovered window (lastSampleUtc, utcSeconds] spans fewer than
+     *   the uncovered window spans a single minute, or the owed steps are
+     *   fewer than the uncovered minutes: a single sample at the window's end. A small "spike" in one
+     *   minute is harmless.
+     * - otherwise: the owed amounts are spread uniformly over the uncovered
+     *   minutes, so no HC consumer sees a per-hour end spike. Integer
+     *   remainders go to the FIRST minutes, keeping the window sum exactly
+     *   equal to the owed amounts for steps, calories and distance alike.
      */
-    private List<LSBand5ActivitySample> buildGapSamples(final long utcSeconds,
-                                                        final int deltaSteps,
-                                                        final int deltaKcal,
-                                                        final int deltaDistM) {
+    private List<LSBand5ActivitySample> buildGapSamples(final long lastSampleUtc,
+                                                        final long utcSeconds,
+                                                        final int owedSteps,
+                                                        final int owedKcal,
+                                                        final int owedDistM) {
         final List<LSBand5ActivitySample> out = new ArrayList<>();
-        if (deltaSteps < GAP_SPREAD_MIN_STEPS) {
-            out.add(buildActivitySample(utcSeconds, deltaSteps, deltaKcal, deltaDistM * 100));
+        // Minute-aligned uncovered window: minute buckets fully inside
+        // (lastSampleUtc, utcSeconds], stamped mid-minute so each lands in its
+        // own [mm:00, mm:01) record.
+        final long firstBucketEnd = ((lastSampleUtc + 1 + 59) / 60) * 60;
+        final long lastBucketEnd = ((utcSeconds + 59) / 60) * 60;
+        final int minutes = (int) Math.max(1, (lastBucketEnd - firstBucketEnd) / 60);
+        if (minutes <= 1 || owedSteps < minutes) {
+            out.add(buildActivitySample(utcSeconds, owedSteps, owedKcal, owedDistM * 100));
             return out;
         }
 
-        // Minute-aligned hour window: the snapshot's minute bucket end is the
-        // hour boundary; samples are stamped mid-minute so each lands in its
-        // own [mm:00, mm:01) record.
-        final long hourEnd = ((utcSeconds + 59) / 60) * 60;
-        final long hourStart = hourEnd - 3600;
-        final int stepsBase = deltaSteps / 60;
-        final int stepsRem = deltaSteps % 60;
-        final int kcalBase = deltaKcal / 60;
-        final int kcalRem = deltaKcal % 60;
-        final int distBase = deltaDistM / 60;
-        final int distRem = deltaDistM % 60;
-        for (int i = 0; i < 60; i++) {
+        final int stepsBase = owedSteps / minutes;
+        final int stepsRem = owedSteps % minutes;
+        final int kcalBase = owedKcal / minutes;
+        final int kcalRem = owedKcal % minutes;
+        final int distBase = owedDistM / minutes;
+        final int distRem = owedDistM % minutes;
+        for (int i = 0; i < minutes; i++) {
             final int s = stepsBase + (i < stepsRem ? 1 : 0);
             final int k = kcalBase + (i < kcalRem ? 1 : 0);
             final int d = distBase + (i < distRem ? 1 : 0);
-            out.add(buildActivitySample(hourStart + i * 60 + 30, s, k, d * 100));
+            out.add(buildActivitySample(firstBucketEnd + i * 60 - 30, s, k, d * 100));
         }
         return out;
     }
@@ -768,30 +854,43 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         return sample;
     }
 
-    /** Coverage / sleep context of the hour ending at utcSeconds. */
-    private static final class HourWindow {
-        final boolean hasActivityCoverage;
+    /** Stored-data context of the minute-aligned hour ending at utcSeconds. */
+    private static final class HourStats {
+        final long lastSampleUtc;   // newest sample in the hour; hourStart-1 when empty
         final boolean hasSleepSamples;
+        final int stepsSum;
+        final int kcalCalSum;
+        final int distMetersSum;
 
-        HourWindow(final boolean hasActivityCoverage, final boolean hasSleepSamples) {
-            this.hasActivityCoverage = hasActivityCoverage;
+        HourStats(final long lastSampleUtc, final boolean hasSleepSamples,
+                  final int stepsSum, final int kcalCalSum, final int distMetersSum) {
+            this.lastSampleUtc = lastSampleUtc;
             this.hasSleepSamples = hasSleepSamples;
+            this.stepsSum = stepsSum;
+            this.kcalCalSum = kcalCalSum;
+            this.distMetersSum = distMetersSum;
         }
     }
 
-    private HourWindow inspectHour(final long utcSeconds) {
+    private HourStats inspectHour(final long utcSeconds) {
         final long hourEnd = ((utcSeconds + 59) / 60) * 60;
         final long hourStart = hourEnd - 3600;
-        boolean covered = false;
+        long lastSampleUtc = hourStart - 1;
         boolean sleep = false;
+        int stepsSum = 0;
+        int kcalCalSum = 0;
+        int distMetersSum = 0;
         try (DBHandler db = GBApplication.acquireDB()) {
             final LSBand5SampleProvider provider =
                     new LSBand5SampleProvider(getDevice(), db.getDaoSession());
             final java.util.List<LSBand5ActivitySample> inHour =
                     provider.getAllActivitySamples((int) Math.max(0, hourStart), (int) hourEnd);
             for (final LSBand5ActivitySample s : inHour) {
-                if (s.getSteps() > 0) {
-                    covered = true;
+                stepsSum += Math.max(0, s.getSteps());
+                kcalCalSum += Math.max(0, s.getActiveCalories());
+                distMetersSum += Math.max(0, s.getDistanceCm()) / 100;
+                if (s.getTimestamp() > lastSampleUtc) {
+                    lastSampleUtc = s.getTimestamp();
                 }
                 if (s.getRawKind() == ActivityKind.DEEP_SLEEP.getCode()
                         || s.getRawKind() == ActivityKind.LIGHT_SLEEP.getCode()
@@ -801,9 +900,10 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             }
         } catch (final Exception e) {
             LOG.warn("LSBAND5 hourly inspection failed, assuming covered", e);
-            return new HourWindow(true, false); // fail safe: never risk double counting
+            // fail safe: never risk double counting
+            return new HourStats(utcSeconds, false, Integer.MAX_VALUE, 0, 0);
         }
-        return new HourWindow(covered, sleep);
+        return new HourStats(lastSampleUtc, sleep, stepsSum, kcalCalSum, distMetersSum);
     }
 
     private static int countMeasurementRecords(final byte[] payload) {
