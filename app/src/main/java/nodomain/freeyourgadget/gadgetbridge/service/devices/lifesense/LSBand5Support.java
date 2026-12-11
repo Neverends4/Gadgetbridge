@@ -104,6 +104,18 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         builder.setDeviceState(GBDevice.State.INITIALIZING);
         authSent = false;
         resetPacketState();
+        // Remember where the previous realtime session ended: the first push of
+        // the new session carries the band's cumulative totals, and the delta
+        // against this is the disconnect backlog, spread over the offline
+        // window (see trySpreadBacklog).
+        if (lastRealtimeUtc != 0 && baseTotalSteps != null) {
+            prevSessionLastUtc = lastRealtimeUtc;
+            prevSessionLastSteps = baseTotalSteps;
+            prevSessionLastKcal = baseTotalKcal;
+            prevSessionLastDistM = baseTotalDistMeters;
+        } else {
+            prevSessionLastUtc = null; // app (re)start: the 0x57 hourly reconciliation covers it
+        }
         // Re-baseline the realtime activity totals for this session.
         baseTotalSteps = null;
         baseTotalKcal = null;
@@ -493,6 +505,16 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     private Integer baseTotalDistMeters;
     private long lastRealtimeUtc;
 
+    // Where the previous realtime session ended; the disconnect backlog
+    // (cumulative delta across the offline window) is spread over that window
+    // when the new session's first push arrives. Null after an app restart —
+    // those windows are covered by the 0x57 hourly reconciliation instead.
+    private static final long BACKLOG_MAX_WINDOW_SECONDS = 7200;
+    private Long prevSessionLastUtc;
+    private long prevSessionLastSteps;
+    private float prevSessionLastKcal;
+    private int prevSessionLastDistM;
+
     // 0x57 hourly archive baseline: the values are day-cumulative hourly
     // snapshots. Consecutive same-day snapshots differenced give hourly
     // increments, stored only for hours without realtime coverage.
@@ -584,6 +606,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 lastRealtimeUtc = utcSeconds;
                 LOG.warn("LSBAND5 realtime baseline set: steps={} kcal={} dist={}",
                         totalSteps, String.format("%.1f", totalKcal), totalDistMeters);
+                trySpreadBacklog(utcSeconds, totalSteps, totalKcal, totalDistMeters);
                 continue;
             }
 
@@ -652,6 +675,72 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
      * (missed snapshots) and midnight rollovers (negative delta) only
      * re-baseline.</p>
      */
+    /**
+     * The first 0x51 push of a new session carries the band's cumulative
+     * totals; the delta against where the previous session ended is the
+     * disconnect backlog (steps/kcal/distance accumulated while the link was
+     * down). Spread it uniformly over the offline window — with minute-mid
+     * timestamps and integer remainder conservation, isomorphic to the 0x57
+     * gap fills — so sessions, charts and the disconnect window's minute
+     * distribution are complete immediately instead of waiting for the next
+     * hourly snapshot reconciliation (which then finds the window covered and
+     * skips, so the two mechanisms never double count).
+     *
+     * <p>Skipped when the window is longer than
+     * {@link #BACKLOG_MAX_WINDOW_SECONDS} (multi-day gaps: the hourly
+     * snapshots reconcile those), when it contains sleep samples, or when
+     * nothing is actually owed (already filled, e.g. by a reconciliation that
+     * ran before the reconnect).</p>
+     */
+    private void trySpreadBacklog(final long firstUtc,
+                                  final int totalSteps,
+                                  final float totalKcal,
+                                  final int totalDistMeters) {
+        if (prevSessionLastUtc == null) {
+            return;
+        }
+        final long winStart = prevSessionLastUtc;
+        final long winEnd = firstUtc;
+        final long backlogSteps = totalSteps - prevSessionLastSteps;
+        final float backlogKcal = totalKcal - prevSessionLastKcal;
+        final int backlogDistM = totalDistMeters - prevSessionLastDistM;
+        prevSessionLastUtc = null; // consume once
+
+        if (winEnd <= winStart) {
+            return;
+        }
+        if (backlogSteps <= 0 || backlogKcal < 0 || backlogDistM < 0) {
+            // counter reset (midnight) or nothing accumulated
+            return;
+        }
+        if (winEnd - winStart > BACKLOG_MAX_WINDOW_SECONDS) {
+            // multi-hour outage: leave it to the 0x57 hourly snapshots
+            LOG.warn("LSBAND5 backlog window too large ({}s), leaving it to hourly reconciliation",
+                    winEnd - winStart);
+            return;
+        }
+
+        final HourStats win = inspectWindow(winStart, winEnd);
+        if (win.hasSleepSamples) {
+            LOG.warn("LSBAND5 backlog window contains sleep samples, skipping spread");
+            return;
+        }
+        final int owedSteps = (int) backlogSteps - win.stepsSum;
+        final int owedKcal = Math.round(backlogKcal * 1000f) - win.kcalCalSum;
+        final int owedDistM = backlogDistM - win.distMetersSum;
+        if (owedSteps <= 0) {
+            LOG.warn("LSBAND5 backlog window already covered (stored {} steps)", win.stepsSum);
+            return;
+        }
+
+        final List<LSBand5ActivitySample> gapSamples =
+                buildGapSamples(win.lastSampleUtc, winEnd, owedSteps, owedKcal, owedDistM);
+        LOG.warn("LSBAND5 disconnect backlog spread over {}-{}s window: owed steps={} kcal={} dist={}m -> {} sample(s)",
+                winStart, winEnd, owedSteps, String.format("%.1f", owedKcal / 1000f), owedDistM,
+                gapSamples.size());
+        persistSamples(gapSamples);
+    }
+
     private void handleHourlyHistory(final byte[] payload) {
         final int recordCount = countMeasurementRecords(payload);
         final List<long[]> records = new ArrayList<>(); // {utc, totalSteps}
@@ -721,7 +810,8 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             // not be double counted, so store only the OWED remainder. The
             // "covered up to the snapshot" check doubles as re-push dedup: once
             // a fill sample exists at the hour end, re-diffed bursts skip.
-            final HourStats hour = inspectHour(utcSeconds);
+            final long hourEnd = ((utcSeconds + 59) / 60) * 60;
+            final HourStats hour = inspectWindow(hourEnd - 3600, hourEnd);
             if (hour.lastSampleUtc >= utcSeconds - 120) {
                 continue; // stored data reaches (almost) the snapshot — fully covered
             }
@@ -872,10 +962,8 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
     }
 
-    private HourStats inspectHour(final long utcSeconds) {
-        final long hourEnd = ((utcSeconds + 59) / 60) * 60;
-        final long hourStart = hourEnd - 3600;
-        long lastSampleUtc = hourStart - 1;
+    private HourStats inspectWindow(final long winStart, final long winEnd) {
+        long lastSampleUtc = winStart - 1;
         boolean sleep = false;
         int stepsSum = 0;
         int kcalCalSum = 0;
@@ -884,7 +972,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             final LSBand5SampleProvider provider =
                     new LSBand5SampleProvider(getDevice(), db.getDaoSession());
             final java.util.List<LSBand5ActivitySample> inHour =
-                    provider.getAllActivitySamples((int) Math.max(0, hourStart), (int) hourEnd);
+                    provider.getAllActivitySamples((int) Math.max(0, winStart), (int) winEnd);
             for (final LSBand5ActivitySample s : inHour) {
                 stepsSum += Math.max(0, s.getSteps());
                 kcalCalSum += Math.max(0, s.getActiveCalories());
@@ -899,9 +987,9 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 }
             }
         } catch (final Exception e) {
-            LOG.warn("LSBAND5 hourly inspection failed, assuming covered", e);
+            LOG.warn("LSBAND5 window inspection failed, assuming covered", e);
             // fail safe: never risk double counting
-            return new HourStats(utcSeconds, false, Integer.MAX_VALUE, 0, 0);
+            return new HourStats(winEnd, false, Integer.MAX_VALUE, 0, 0);
         }
         return new HourStats(lastSampleUtc, sleep, stepsSum, kcalCalSum, distMetersSum);
     }

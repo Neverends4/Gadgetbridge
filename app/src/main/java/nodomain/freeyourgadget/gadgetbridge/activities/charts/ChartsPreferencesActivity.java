@@ -88,6 +88,7 @@ public class ChartsPreferencesActivity extends AbstractSettingsActivityV2 {
             setInputTypeFor("chart_list_max_idle_phase_length", InputType.TYPE_CLASS_NUMBER);
             setInputTypeFor("chart_list_min_steps_per_minute", InputType.TYPE_CLASS_NUMBER);
             setInputTypeFor("chart_list_min_steps_per_minute_for_run", InputType.TYPE_CLASS_NUMBER);
+        setInputTypeFor("chart_list_min_steps_per_minute_for_walk", InputType.TYPE_CLASS_NUMBER);
 
             final Preference aboutUserPref = findPreference("pref_category_activity_personal");
             if (aboutUserPref != null) {

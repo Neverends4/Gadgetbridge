@@ -1601,6 +1601,7 @@
     <string name="pref_chart_sleep_range_noon">Noon (12:00)</string>
     <string name="pref_chart_sleep_range_18h">Evening (18:00)</string>
     <string name="activity_prefs_chart_min_steps_per_minute_for_run">Minimal steps per minute to detect run</string>
+    <string name="activity_prefs_chart_min_steps_per_minute_for_walk">Minimal steps per minute to detect walk</string>
     <string name="activity_prefs_chart_min_steps_per_minute">Minimal steps per minute to detect activity</string>
     <string name="activity_prefs_chart_max_idle_phase_length">Pause length to separate activities (minutes)</string>
     <string name="activity_prefs_chart_min_session_length">Minimal activity length (minutes)</string>

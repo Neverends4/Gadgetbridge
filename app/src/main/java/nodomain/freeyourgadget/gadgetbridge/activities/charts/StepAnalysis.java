@@ -284,12 +284,18 @@ public class StepAnalysis {
     }
 
     private ActivityKind detect_activity_kind(int session_length, int activeSteps, int heartRateAverage, float intensity) {
+        if (session_length <= 0) {
+            return ActivityKind.ACTIVITY;
+        }
         final int MIN_STEPS_PER_MINUTE_FOR_RUN = GBApplication.getPrefs().getInt("chart_list_min_steps_per_minute_for_run", 120);
+        final int MIN_STEPS_PER_MINUTE_FOR_WALK = GBApplication.getPrefs().getInt("chart_list_min_steps_per_minute_for_walk", 50);
         int spm = (int) (activeSteps / (session_length / 60));
         if (spm > MIN_STEPS_PER_MINUTE_FOR_RUN) {
             return ActivityKind.RUNNING;
         }
-        if (activeSteps > 200) {
+        // Rate-based, not volume-based: a short 3-minute walk (180 steps, 60 spm)
+        // is a walk even though its total is below any absolute step threshold.
+        if (spm >= MIN_STEPS_PER_MINUTE_FOR_WALK) {
             return ActivityKind.WALKING;
         }
         if (heartRateAverage > 90 && intensity > 15) { //needs tuning

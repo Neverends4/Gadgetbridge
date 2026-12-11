@@ -16,6 +16,11 @@ import nodomain.freeyourgadget.gadgetbridge.model.SleepSession
 object SleepStagesChartData {
     private const val MAX_INTENSITY = 1.0
 
+    /** Gaps longer than this between consecutive samples break the area:
+     *  there is no data in between, so interpolating across the span would
+     *  draw a fake slope (e.g. a workout "decaying" over hours). */
+    private const val MAX_AREA_GAP_SECONDS = 30.0 * 60.0
+
     data class SessionSamples(val seconds: LongArray, val stages: IntArray)
 
     /** Stage boundaries from the shared sessions, including gaps between separate sessions. */
@@ -173,18 +178,30 @@ object SleepStagesChartData {
         if (seconds.isEmpty() && hrPoints.isEmpty()) {
             return ChartSpec.EMPTY
         }
-        // One area per stretch of a stage, so separate stretches aren't joined along the bottom
+        // One area per stretch of a stage, so separate stretches aren't joined along the bottom.
+        // A long time gap between consecutive samples (device offline, no data
+        // recorded) breaks the area with vertical edges instead of drawing a
+        // fake linear ramp across the empty span.
         val areas = mutableListOf<Pair<Int, MutableList<ChartPoint>>>()
         for (i in seconds.indices) {
             val x = seconds[i].toDouble()
             val stage = stages[i]
+            val prevX = if (i > 0) seconds[i - 1].toDouble() else x
+            val gapBreak = i > 0 && (x - prevX) > MAX_AREA_GAP_SECONDS
             if (i == 0) {
                 areas += stage to mutableListOf(ChartPoint(x, 0.0))
             } else if (stages[i - 1] != stage) {
                 val previous = stages[i - 1]
-                val ramp = previous != notWornStage && stage != notWornStage
-                areas.last().second += ChartPoint(x, if (ramp) values[i] else values[i - 1])
-                areas.last().second += ChartPoint(x, 0.0)
+                val ramp = previous != notWornStage && stage != notWornStage && !gapBreak
+                if (gapBreak) {
+                    areas.last().second += ChartPoint(prevX, 0.0)
+                } else {
+                    areas.last().second += ChartPoint(x, if (ramp) values[i] else values[i - 1])
+                    areas.last().second += ChartPoint(x, 0.0)
+                }
+                areas += stage to mutableListOf(ChartPoint(x, 0.0))
+            } else if (gapBreak) {
+                areas.last().second += ChartPoint(prevX, 0.0)
                 areas += stage to mutableListOf(ChartPoint(x, 0.0))
             }
             areas.last().second += ChartPoint(x, values[i])
