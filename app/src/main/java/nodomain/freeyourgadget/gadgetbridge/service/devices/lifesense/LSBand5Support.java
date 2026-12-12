@@ -773,6 +773,22 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                     winEnd - winStart);
             return;
         }
+        if (winStart / 3600 != (winEnd - 1) / 3600) {
+            // Window crosses an hour boundary. The uniform spread would
+            // misallocate steps across the boundary (the band's real walking
+            // within the window is never uniform), and the hourly snapshot
+            // reconciliation is add-only: it fills the deficit hour but never
+            // claws back the surplus hour, so the misallocation becomes a net
+            // double count (observed: +133 steps on 2026-12-12, disconnect
+            // 13:08-14:08 with 320-step backlog concentrated near the hour
+            // boundary). Cross-hour windows are left entirely to the snapshot
+            // reconciliation, which diffs every hour exactly; reconnect bursts
+            // usually deliver the needed snapshot immediately, only the
+            // in-progress hour waits for its own snapshot (<= 1 h).
+            LOG.warn("LSBAND5 backlog window {}-{}s crosses an hour boundary, leaving it to hourly reconciliation",
+                    winStart, winEnd);
+            return;
+        }
 
         final HourStats win = inspectWindow(winStart, winEnd);
         if (win.hasSleepSamples) {
