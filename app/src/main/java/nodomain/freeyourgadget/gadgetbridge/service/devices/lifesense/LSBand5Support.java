@@ -370,6 +370,11 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
      *   ACTIVITY and ends the confirmed period, and so does a long restless
      *   stretch (see SLEEP_AWAKE_EXIT_SAMPLES), so the next sleep (e.g. a real
      *   nap) needs its own confirmation again.
+     * - Clock gate: OUTSIDE the configured sleep window (see
+     *   inSleepGateWindow) a new session needs more consecutive in-band
+     *   samples (daytime confirmation, default 8 ≈ 40 min) — toilet/phone
+     *   stillness is short, real sleep is not. Ongoing confirmed sessions are
+     *   never cut by the gate, so sleeping in past the window end is fine.
      */
     private void handleSleepPush(final byte[] payload) {
         if (payload.length < 11) {
@@ -431,12 +436,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             }
         }
         pendingSleep.add(new long[]{utcSeconds, sleepValue});
-        if (pendingSleep.size() < SLEEP_CONFIRM_SAMPLES) {
+        if (pendingSleep.size() < requiredConfirmSamples()) {
             return;
         }
-        // 3 consecutive low values within the window -> asleep. Backfill.
-        LOG.warn("LSBAND5 sleep confirmed after {} low samples, backfilling",
-                pendingSleep.size());
+        // Enough consecutive low values within the window -> asleep. Backfill.
+        LOG.warn("LSBAND5 sleep confirmed after {} low samples (required {}, gate window {}), backfilling",
+                pendingSleep.size(), requiredConfirmSamples(), inSleepGateWindow());
         final List<LSBand5ActivitySample> backfill = new ArrayList<>();
         for (final long[] p : pendingSleep) {
             backfill.add(buildSleepSample(p[0], (int) p[1], classifySleepValue((int) p[1])));
@@ -494,9 +499,58 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     private static final int SLEEP_CONFIRM_SAMPLES = 6;          // ~30 min at 5 min cadence
     private static final int SLEEP_AWAKE_EXIT_SAMPLES = 6;       // ~30 min of restless-awake ends sleep
     private static final long SLEEP_CONFIRM_WINDOW_SECONDS = 60 * 20; // tolerate missed pushes
+
+    /**
+     * Sleep-gate window: new-session CONFIRMATION outside this local-time
+     * window requires the (longer) daytime sample count instead of
+     * {@link #SLEEP_CONFIRM_SAMPLES}. Configured in minutes-of-day via device
+     * prefs; defaults wrap midnight (22:00-08:00). Confirmed sessions always
+     * continue regardless of the clock — the gate only raises the bar for
+     * STARTING a new session, so sleeping in past the window end still works.
+     * Rationale: toilet/phone sessions produce values indistinguishable from
+     * real sleep (wrist micro-movements stay &lt;= 50); only clock context and
+     * duration separate them. Defaults are conservative: an 8-sample (40 min)
+     * daytime bar still admits longer still bouts — tune via prefs.
+     */
+    private static final String PREF_SLEEP_GATE_START_MINUTES = "lifesense_sleep_gate_start_minutes";
+    private static final String PREF_SLEEP_GATE_END_MINUTES = "lifesense_sleep_gate_end_minutes";
+    private static final String PREF_SLEEP_DAY_CONFIRM_SAMPLES = "lifesense_sleep_day_confirm_samples";
+    private static final int SLEEP_GATE_START_DEFAULT = 22 * 60; // 22:00
+    private static final int SLEEP_GATE_END_DEFAULT = 8 * 60;    // 08:00
+    private static final int SLEEP_DAY_CONFIRM_SAMPLES_DEFAULT = 8; // ~40 min
+
     private final List<long[]> pendingSleep = new ArrayList<>(); // {utcSeconds, sleepValue}
     private int awakeRun = 0;
     private boolean sleepConfirmed = false;
+
+    /** Local-time gate check: true inside the configured sleep window. */
+    private boolean inSleepGateWindow() {
+        final java.util.Calendar cal = java.util.Calendar.getInstance();
+        final int minutesOfDay = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60
+                + cal.get(java.util.Calendar.MINUTE);
+        final int start = getDevicePrefs().getInt(PREF_SLEEP_GATE_START_MINUTES, SLEEP_GATE_START_DEFAULT);
+        final int end = getDevicePrefs().getInt(PREF_SLEEP_GATE_END_MINUTES, SLEEP_GATE_END_DEFAULT);
+        if (start == end) {
+            return true; // degenerate window: treat every moment as night rules
+        }
+        return start < end
+                ? (minutesOfDay >= start && minutesOfDay < end)
+                : (minutesOfDay >= start || minutesOfDay < end); // wraps midnight
+    }
+
+    /** Samples required to confirm a NEW sleep session at the current clock. */
+    private int requiredConfirmSamples() {
+        if (inSleepGateWindow()) {
+            return SLEEP_CONFIRM_SAMPLES;
+        }
+        final int daySamples = getDevicePrefs().getInt(
+                PREF_SLEEP_DAY_CONFIRM_SAMPLES, SLEEP_DAY_CONFIRM_SAMPLES_DEFAULT);
+        return Math.max(SLEEP_CONFIRM_SAMPLES, daySamples);
+    }
+
+    private SharedPreferences getDevicePrefs() {
+        return GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress());
+    }
 
     // Cumulative-totals baseline for the 0x51 realtime stream. The first record
     // of a session only establishes the baseline; increments are derived from it.
