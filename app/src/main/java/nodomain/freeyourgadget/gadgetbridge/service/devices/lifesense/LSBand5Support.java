@@ -528,8 +528,8 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         final java.util.Calendar cal = java.util.Calendar.getInstance();
         final int minutesOfDay = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60
                 + cal.get(java.util.Calendar.MINUTE);
-        final int start = getDevicePrefs().getInt(PREF_SLEEP_GATE_START_MINUTES, SLEEP_GATE_START_DEFAULT);
-        final int end = getDevicePrefs().getInt(PREF_SLEEP_GATE_END_MINUTES, SLEEP_GATE_END_DEFAULT);
+        final int start = getSleepPrefs().getInt(PREF_SLEEP_GATE_START_MINUTES, SLEEP_GATE_START_DEFAULT);
+        final int end = getSleepPrefs().getInt(PREF_SLEEP_GATE_END_MINUTES, SLEEP_GATE_END_DEFAULT);
         if (start == end) {
             return true; // degenerate window: treat every moment as night rules
         }
@@ -543,12 +543,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         if (inSleepGateWindow()) {
             return SLEEP_CONFIRM_SAMPLES;
         }
-        final int daySamples = getDevicePrefs().getInt(
+        final int daySamples = getSleepPrefs().getInt(
                 PREF_SLEEP_DAY_CONFIRM_SAMPLES, SLEEP_DAY_CONFIRM_SAMPLES_DEFAULT);
         return Math.max(SLEEP_CONFIRM_SAMPLES, daySamples);
     }
 
-    private SharedPreferences getDevicePrefs() {
+    private SharedPreferences getSleepPrefs() {
         return GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress());
     }
 
