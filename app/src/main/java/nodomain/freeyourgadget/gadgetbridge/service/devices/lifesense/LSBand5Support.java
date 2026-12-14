@@ -108,14 +108,23 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         // the new session carries the band's cumulative totals, and the delta
         // against this is the disconnect backlog, spread over the offline
         // window (see trySpreadBacklog).
-        if (lastRealtimeUtc != 0 && baseTotalSteps != null) {
+        //
+        // The capture must SURVIVE record-less reconnect cycles. Normal usage
+        // is "phone on the desk, band taken to another room": the link drops
+        // on distance and flaps while the user moves around, often with no
+        // 0x51 records between cycles (stationary). Nulling the capture here
+        // made every later baseline absorption a permanent loss (observed
+        // 2026-12-14: 78 steps lost in one morning of range flapping). Keep
+        // the newest known position; an older one is still the best estimate.
+        if (lastRealtimeUtc != 0 && baseTotalSteps != null
+                && (prevSessionLastUtc == null || lastRealtimeUtc > prevSessionLastUtc)) {
             prevSessionLastUtc = lastRealtimeUtc;
             prevSessionLastSteps = baseTotalSteps;
             prevSessionLastKcal = baseTotalKcal;
             prevSessionLastDistM = baseTotalDistMeters;
-        } else {
-            prevSessionLastUtc = null; // app (re)start: the 0x57 hourly reconciliation covers it
         }
+        // else: keep the existing capture (or none, on a fresh app process —
+        // then the 0x57 hourly reconciliation covers the gap).
         // Re-baseline the realtime activity totals for this session.
         baseTotalSteps = null;
         baseTotalKcal = null;
@@ -572,7 +581,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     // 0x57 hourly archive baseline: the values are day-cumulative hourly
     // snapshots. Consecutive same-day snapshots differenced give hourly
     // increments, stored only for hours without realtime coverage.
-    private static final long HOURLY_SNAPSHOT_MAX_GAP_SECONDS = 7200;
+    // The gap cap is a sanity limit, not a hard rule: the owed remainder is
+    // exact (snapshot diff minus all stored samples in the span), so multi-hour
+    // gaps from range outages are reconciled (v284). 6h keeps pathological
+    // multi-day diffs (device off for days) from smearing steps across days;
+    // gaps crossing midnight re-baseline via the negative-delta guard anyway.
+    private static final long HOURLY_SNAPSHOT_MAX_GAP_SECONDS = 6 * 3600;
 
     /**
      * One-time cleanup: every battery event published before 2026-12-10 09:53 CST
@@ -796,8 +810,11 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return;
         }
         final int owedSteps = (int) backlogSteps - win.stepsSum;
-        final int owedKcal = Math.round(backlogKcal * 1000f) - win.kcalCalSum;
-        final int owedDistM = backlogDistM - win.distMetersSum;
+        // kcal/dist owed can go slightly negative from re-baseline rounding
+        // while steps owed stays positive (observed 2026-12-14: owed kcal=-0.6
+        // produced a negative-calorie sample); clamp so nothing negative is stored.
+        final int owedKcal = Math.max(0, Math.round(backlogKcal * 1000f) - win.kcalCalSum);
+        final int owedDistM = Math.max(0, backlogDistM - win.distMetersSum);
         if (owedSteps <= 0) {
             LOG.warn("LSBAND5 backlog window already covered (stored {} steps)", win.stepsSum);
             return;
@@ -853,6 +870,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             final int deltaSteps = (int) (totalSteps - lastHourlySteps);
             final int deltaKcal = Math.round((totalKcal - lastHourlyKcal) * 1000f);
             final int deltaDistM = totalDistMeters - lastHourlyDistM;
+            final long spanStart = lastHourlyUtc; // diff covers (spanStart, utcSeconds]
             lastHourlyUtc = utcSeconds;
             lastHourlySteps = totalSteps;
             lastHourlyKcal = totalKcal;
@@ -875,33 +893,36 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 continue;
             }
 
-            // Reconciliation: the snapshot diff covers (lastHourlyUtc, utcSeconds].
-            // Whatever the realtime stream already stored for that window must
-            // not be double counted, so store only the OWED remainder. The
-            // "covered up to the snapshot" check doubles as re-push dedup: once
-            // a fill sample exists at the hour end, re-diffed bursts skip.
-            final long hourEnd = ((utcSeconds + 59) / 60) * 60;
-            final HourStats hour = inspectWindow(hourEnd - 3600, hourEnd);
-            if (hour.lastSampleUtc >= utcSeconds - 120) {
+            // Reconciliation: the snapshot diff covers (spanStart, utcSeconds].
+            // Missed snapshots (band out of BLE range while the phone stays
+            // behind) make this span several hours; the owed remainder minus
+            // ALL stored samples in the span is still exact, so reconcile over
+            // the whole span instead of only its tail hour. The "covered up to
+            // the snapshot" check doubles as re-push dedup: once a fill sample
+            // exists at the snapshot time, re-diffed bursts skip.
+            final HourStats win = inspectWindow(spanStart, utcSeconds);
+            if (win.lastSampleUtc >= utcSeconds - 120) {
                 continue; // stored data reaches (almost) the snapshot — fully covered
             }
-            if (hour.hasSleepSamples) {
-                // Spreading steps into a sleeping hour would cut the sleep
+            if (win.hasSleepSamples) {
+                // Spreading steps into a sleeping span would cut the sleep
                 // session apart (the segmenter truncates on steps>0). Night
                 // steps are tiny; dropping the fill is the safer choice.
                 LOG.warn("LSBAND5 hourly window at utc={} contains sleep samples, skipping fill", utcSeconds);
                 continue;
             }
 
-            final int owedSteps = deltaSteps - hour.stepsSum;
-            final int owedKcal = deltaKcal - hour.kcalCalSum;
-            final int owedDistM = deltaDistM - hour.distMetersSum;
+            final int owedSteps = deltaSteps - win.stepsSum;
+            // kcal/dist owed can go slightly negative from re-baseline rounding
+            // (steps owed stays positive); clamp so no negative sample is stored.
+            final int owedKcal = Math.max(0, deltaKcal - win.kcalCalSum);
+            final int owedDistM = Math.max(0, deltaDistM - win.distMetersSum);
             if (owedSteps <= 0) {
                 continue; // fully covered (or rounding overshoot)
             }
 
             final List<LSBand5ActivitySample> gapSamples =
-                    buildGapSamples(hour.lastSampleUtc, utcSeconds, owedSteps, owedKcal, owedDistM);
+                    buildGapSamples(win.lastSampleUtc, utcSeconds, owedSteps, owedKcal, owedDistM);
             LOG.warn("LSBAND5 hourly gap fill at utc={} owed steps={} kcal={} dist={}m -> {} sample(s)",
                     utcSeconds, owedSteps, String.format("%.1f", owedKcal / 1000f), owedDistM,
                     gapSamples.size());
