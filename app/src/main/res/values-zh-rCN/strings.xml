@@ -950,6 +950,7 @@
     <string name="activity_prefs_chart_max_idle_phase_length">以暂停长度来分割活动（分钟）</string>
     <string name="activity_prefs_chart_min_steps_per_minute">每分钟检测到的最小活动步数</string>
     <string name="activity_prefs_chart_min_steps_per_minute_for_run">每分钟检测跑步的最小步数</string>
+    <string name="activity_prefs_chart_min_steps_per_minute_for_walk">每分钟检测步行的最小步数</string>
     <string name="charts_activity_list">活动列表</string>
     <string name="chart_get_active_and_synchronize">做一些运动来同步设备。</string>
     <string name="chart_no_active_data">未检测到活动。</string>
@@ -3798,6 +3799,7 @@
     <string name="pref_printer_print_received_text">打印分享到 Gadgetbridge 的文本</string>
     <string name="devicetype_generic_headphones">耳机</string>
     <string name="devicetype_generic_heart_rate_sensor">心率传感器</string>
+    <string name="devicetype_ls_band_5">乐心手环 5</string>
     <string name="minutes_100m">分钟/100米</string>
     <string name="minutes_100yd">分钟/100码</string>
     <string name="error_queue_is_dead">GB 处理队列已停止</string>

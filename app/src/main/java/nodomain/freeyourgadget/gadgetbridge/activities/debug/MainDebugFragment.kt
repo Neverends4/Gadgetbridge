@@ -21,7 +21,6 @@ import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventCameraRemo
 import nodomain.freeyourgadget.gadgetbridge.devices.DeviceManager
 import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice
 import nodomain.freeyourgadget.gadgetbridge.model.DeviceType
-import nodomain.freeyourgadget.gadgetbridge.util.FileUtils
 import nodomain.freeyourgadget.gadgetbridge.util.GB
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
@@ -56,10 +55,10 @@ class MainDebugFragment : AbstractDebugFragment() {
             it.setOnPreferenceChangeListener { _: Preference?, newVal: Any? ->
                 val doEnable = newVal == true
                 try {
-                    if (doEnable) {
-                        FileUtils.getExternalFilesDir() // ensures that it is created
-                    }
                     Logging.getInstance().setFileLoggingEnabled(doEnable)
+                    if (doEnable) {
+                        Logging.getInstance().logPath?.let { path -> logToFilePreference.summary = path }
+                    }
                 } catch (ex: IOException) {
                     GB.toast(
                         requireContext().applicationContext,
@@ -86,10 +85,11 @@ class MainDebugFragment : AbstractDebugFragment() {
                 if (logRestart != null) {
                     logRestart.isVisible = true
                     logRestart.setOnPreferenceClickListener { preference: Preference? ->
-                        Logging.getInstance().setFileLoggingEnabled(logToFilePreference.isChecked)
-                        if (Logging.getInstance().isFileLoggerInitialized) {
+                        Logging.getInstance().setFileLoggingEnabled(true)
+                        logToFilePreference.isChecked = true
+                        if (Logging.getInstance().logPath != null) {
                             logToFilePreference.isEnabled = true
-                            logToFilePreference.setSummary(null)
+                            logToFilePreference.summary = Logging.getInstance().logPath
                             logRestart.isVisible = false
                         }
                         true

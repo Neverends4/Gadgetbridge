@@ -164,6 +164,15 @@
             android:title="@string/activity_prefs_chart_min_steps_per_minute_for_run"
             app:iconSpaceReserved="false"
             app:useSimpleSummaryProvider="true" />
+
+        <EditTextPreference
+            android:defaultValue="50"
+            android:inputType="number"
+            android:key="chart_list_min_steps_per_minute_for_walk"
+            android:maxLength="3"
+            android:title="@string/activity_prefs_chart_min_steps_per_minute_for_walk"
+            app:iconSpaceReserved="false"
+            app:useSimpleSummaryProvider="true" />
     </PreferenceCategory>
 
     <PreferenceCategory
