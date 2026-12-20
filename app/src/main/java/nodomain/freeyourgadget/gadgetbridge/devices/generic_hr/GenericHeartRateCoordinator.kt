@@ -12,7 +12,7 @@ import nodomain.freeyourgadget.gadgetbridge.service.DeviceSupport
 import nodomain.freeyourgadget.gadgetbridge.service.btle.GattService
 import nodomain.freeyourgadget.gadgetbridge.service.devices.generic_hr.GenericHeartRateSupport
 
-class GenericHeartRateCoordinator : AbstractBLEDeviceCoordinator() {
+open class GenericHeartRateCoordinator : AbstractBLEDeviceCoordinator() {
     override fun isExperimental(): Boolean {
         // Not heavily tested
         return true

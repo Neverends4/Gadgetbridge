@@ -78,7 +78,6 @@ import nodomain.freeyourgadget.gadgetbridge.activities.quicksettings.QuickSettin
 import nodomain.freeyourgadget.gadgetbridge.externalevents.TimeChangeReceiver;
 import nodomain.freeyourgadget.gadgetbridge.externalevents.comaps.CoMapsNavigationReceiverFactory;
 import nodomain.freeyourgadget.gadgetbridge.externalevents.opentracks.OpenTracksController;
-import nodomain.freeyourgadget.gadgetbridge.util.FileUtils;
 import nodomain.freeyourgadget.gadgetbridge.util.GB;
 import nodomain.freeyourgadget.gadgetbridge.util.GBPrefs;
 import nodomain.freeyourgadget.gadgetbridge.util.NotificationUtils;
@@ -212,11 +211,14 @@ public class SettingsActivity extends AbstractSettingsActivityV2 implements Acti
                 logToFilePreference.setOnPreferenceChangeListener((preference, newVal) -> {
                     boolean doEnable = Boolean.TRUE.equals(newVal);
                     try {
-                        if (doEnable) {
-                            FileUtils.getExternalFilesDir(); // ensures that it is created
-                        }
                         Logging.getInstance().setFileLoggingEnabled(doEnable);
-                    } catch (IOException ex) {
+                        if (doEnable) {
+                            final String logPath = Logging.getInstance().getLogPath();
+                            if (logPath != null) {
+                                logToFilePreference.setSummary(logPath);
+                            }
+                        }
+                    } catch (Exception ex) {
                         GB.toast(requireContext().getApplicationContext(),
                                 getString(R.string.error_creating_directory_for_logfiles, ex.getLocalizedMessage()),
                                 Toast.LENGTH_LONG,
@@ -234,12 +236,13 @@ public class SettingsActivity extends AbstractSettingsActivityV2 implements Acti
                     if (logRestart != null) {
                         logRestart.setVisible(true);
                         logRestart.setOnPreferenceClickListener(preference -> {
-                            Logging.getInstance().setFileLoggingEnabled(logToFilePreference.isChecked());
-                            if (Logging.getInstance().isFileLoggerInitialized()) {
+                            Logging.getInstance().setFileLoggingEnabled(true);
+                            logToFilePreference.setChecked(true);
+                            final String logPath = Logging.getInstance().getLogPath();
+                            if (logPath != null) {
                                 logToFilePreference.setEnabled(true);
-                                logToFilePreference.setSummary(null);
+                                logToFilePreference.setSummary(logPath);
                                 logRestart.setVisible(false);
-
                             }
                             return true;
                         });

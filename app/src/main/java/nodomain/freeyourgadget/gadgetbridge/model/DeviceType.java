@@ -469,6 +469,7 @@ import nodomain.freeyourgadget.gadgetbridge.devices.jyou.TeclastH30.TeclastH30Co
 import nodomain.freeyourgadget.gadgetbridge.devices.jyou.y5.Y5Coordinator;
 import nodomain.freeyourgadget.gadgetbridge.devices.keephealth.C60DeviceCoordinator;
 import nodomain.freeyourgadget.gadgetbridge.devices.laxasfit.LaxasFitCoordinator;
+import nodomain.freeyourgadget.gadgetbridge.devices.lifesense.LSBand5Coordinator;
 import nodomain.freeyourgadget.gadgetbridge.devices.lefun.BohemicSmartBraceletDeviceCoordinator;
 import nodomain.freeyourgadget.gadgetbridge.devices.lefun.LefunDeviceCoordinator;
 import nodomain.freeyourgadget.gadgetbridge.devices.lefun.VivitarHrBpMonitorActivityTrackerCoordinator;
@@ -1305,6 +1306,7 @@ public enum DeviceType {
     COLMI_R10(ColmiR10Coordinator::new),
     COLMI_R12(ColmiR12Coordinator::new),
     H59(H59Coordinator::new),
+    LS_BAND_5(LSBand5Coordinator::new),
     COLMI_I28_ULTRA(ColmiI28UltraCoordinator::new),
     COLMI_I31(ColmiI31Coordinator::new),
     COLMI_P10(ColmiP10Coordinator::new),

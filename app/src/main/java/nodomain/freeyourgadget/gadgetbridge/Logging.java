@@ -26,6 +26,7 @@ import androidx.annotation.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.File;
 import java.io.IOException;
 
 import ch.qos.logback.classic.Level;
@@ -193,7 +194,16 @@ public class Logging {
     }
 
     protected String createLogDirectory() throws IOException {
-        return FileUtils.getExternalFilesDir().getAbsolutePath();
+        try {
+            return FileUtils.getExternalFilesDir().getAbsolutePath();
+        } catch (final IOException ex) {
+            LOG.warn("External files dir not writable, falling back to internal files dir", ex);
+            final File internal = new File(GBApplication.getContext().getFilesDir(), "logs");
+            if ((!internal.exists() && !internal.mkdirs()) || !internal.canWrite()) {
+                throw new IOException("Neither external nor internal log directory is writable", ex);
+            }
+            return internal.getAbsolutePath();
+        }
     }
 
     private void init() throws IOException {

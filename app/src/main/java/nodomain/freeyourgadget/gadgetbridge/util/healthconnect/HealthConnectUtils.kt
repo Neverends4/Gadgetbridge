@@ -719,6 +719,10 @@ class HealthConnectUtils {
                                 healthConnectClient, gbDevice, metadata, offset,
                                 currentSliceStartTs, currentSliceEndTs, grantedPermissions, activityBasedSamples
                             ))
+                            sliceStats.add(SpeedSyncer.sync(
+                                healthConnectClient, gbDevice, metadata, offset,
+                                currentSliceStartTs, currentSliceEndTs, grantedPermissions, activityBasedSamples
+                            ))
                         }
                     }
                 }
