@@ -1053,8 +1053,22 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
     }
 
+    /**
+     * Stored-data context of the half-open window {@code (winStart, winEnd]}.
+     * The sample at {@code winStart} itself (if any) belongs to the previous
+     * accounting interval and is already folded into the caller's baseline
+     * ({@code prevSessionLastSteps} / {@code lastHourlySteps}); the query
+     * bounds in the provider are inclusive on both ends, so winStart must be
+     * shifted by one second. Counting the boundary sample used to subtract
+     * its steps a second time: on 2026-12-20 an 11:29 reconnect owed 40 steps
+     * but the boundary sample (45 steps at 11:29:00) made the window look
+     * "already covered" and all 40 steps were dropped, and a 12:04 reconnect
+     * trimmed a 42-step backlog to 40. The same off-by-one also let a sleep
+     * sample sitting exactly on winStart mark a whole span as containing
+     * sleep and skip its reconciliation.
+     */
     private HourStats inspectWindow(final long winStart, final long winEnd) {
-        long lastSampleUtc = winStart - 1;
+        long lastSampleUtc = winStart;
         boolean sleep = false;
         int stepsSum = 0;
         int kcalCalSum = 0;
@@ -1063,7 +1077,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             final LSBand5SampleProvider provider =
                     new LSBand5SampleProvider(getDevice(), db.getDaoSession());
             final java.util.List<LSBand5ActivitySample> inHour =
-                    provider.getAllActivitySamples((int) Math.max(0, winStart), (int) winEnd);
+                    provider.getAllActivitySamples((int) Math.max(0, winStart + 1), (int) winEnd);
             for (final LSBand5ActivitySample s : inHour) {
                 stepsSum += Math.max(0, s.getSteps());
                 kcalCalSum += Math.max(0, s.getActiveCalories());

@@ -78,8 +78,8 @@ android {
         manifestPlaceholders["oauthRedirectScheme"] = "nodomain.freeyourgadget.gadgetbridge"
         applicationId = "nodomain.freeyourgadget.gadgetbridge"
         // Note: always bump BOTH versionCode and versionName!
-        versionName = "2026.11.28"
-        versionCode = 284
+        versionName = "2026.11.29"
+        versionCode = 285
         buildConfigField("boolean", "INTERNET_ACCESS", "false")
     }
 
