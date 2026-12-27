@@ -566,6 +566,47 @@ class HealthConnectUtils {
         internal const val MIN_VALID_SAMPLE_MILLIS = MIN_VALID_SAMPLE_SECONDS * 1000
 
         /**
+         * Rewinds the ACTIVITY sync cursor so the next sync re-reads samples starting before
+         * [earliestTimestampSeconds]. Needed when a device backfills samples at timestamps older
+         * than the cursor's one-hour late-sample lookback (e.g. LS Band 5 hourly reconciliation
+         * inserting a gap sample hours in the past): those samples would otherwise never reach
+         * Health Connect, leaving HC lagging behind Gadgetbridge forever. Re-synced minutes are
+         * upserted by clientRecordId, so rewinding does not duplicate records.
+         */
+        @JvmStatic
+        fun rewindActivitySyncState(gbDevice: GBDevice, earliestTimestampSeconds: Long) {
+            if (earliestTimestampSeconds <= 0) return
+            try {
+                GBApplication.acquireDB().use { db ->
+                    val deviceFromDb = DBHelper.findDevice(gbDevice, db.daoSession) ?: return
+                    val deviceId = deviceFromDb.id ?: return
+                    val syncStateDao = db.daoSession.healthConnectSyncStateDao ?: return
+                    val dataType = HealthConnectPermissionManager.HealthConnectDataType.ACTIVITY.name
+                    val syncState = syncStateDao.queryBuilder()
+                        .where(
+                            HealthConnectSyncStateDao.Properties.DeviceId.eq(deviceId),
+                            HealthConnectSyncStateDao.Properties.DataType.eq(dataType)
+                        )
+                        .unique() ?: return // no cursor yet: the initial sync already covers old samples
+                    val currentMs = storedSyncCursorToMillis(syncState.lastSyncTimestamp)
+                    val targetMs = maxOf(MIN_VALID_SAMPLE_MILLIS, earliestTimestampSeconds * 1000L - 1000L)
+                    if (targetMs >= currentMs) return
+                    CompanionLogger.info(
+                        "$HC_SYNC_TAG Rewinding sync state for {}({}) from {} to {} for retroactive samples",
+                        gbDevice.aliasOrName, dataType,
+                        Instant.ofEpochMilli(currentMs), Instant.ofEpochMilli(targetMs)
+                    )
+                    syncStateDao.insertOrReplace(HealthConnectSyncState(deviceId, dataType, targetMs))
+                }
+            } catch (e: Exception) {
+                CompanionLogger.warn(
+                    "$HC_SYNC_TAG Failed to rewind sync state for {}(ACTIVITY): {}",
+                    gbDevice.aliasOrName, e.localizedMessage
+                )
+            }
+        }
+
+        /**
          * Deletes the sync state of [dataType] for [gbDevice].
          */
         @JvmStatic

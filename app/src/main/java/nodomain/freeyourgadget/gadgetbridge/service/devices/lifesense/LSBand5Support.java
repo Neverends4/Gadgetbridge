@@ -20,6 +20,9 @@ import android.bluetooth.BluetoothGatt;
 import android.bluetooth.BluetoothGattCharacteristic;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,6 +50,7 @@ import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
 import nodomain.freeyourgadget.gadgetbridge.model.ActivityKind;
 import nodomain.freeyourgadget.gadgetbridge.model.ActivitySample;
 import nodomain.freeyourgadget.gadgetbridge.model.ActivityUser;
+import nodomain.freeyourgadget.gadgetbridge.model.BatteryState;
 import nodomain.freeyourgadget.gadgetbridge.service.btle.AbstractBTLESingleDeviceSupport;
 import nodomain.freeyourgadget.gadgetbridge.service.btle.GattService;
 import nodomain.freeyourgadget.gadgetbridge.service.btle.TransactionBuilder;
@@ -55,6 +59,7 @@ import nodomain.freeyourgadget.gadgetbridge.service.btle.profiles.deviceinfo.Dev
 import nodomain.freeyourgadget.gadgetbridge.service.btle.profiles.deviceinfo.DeviceInfoProfile;
 import nodomain.freeyourgadget.gadgetbridge.util.GB;
 import nodomain.freeyourgadget.gadgetbridge.util.StringUtils;
+import nodomain.freeyourgadget.gadgetbridge.util.healthconnect.HealthConnectUtils;
 
 /**
  * Experimental support for the Lifesense A5 pedometer protocol (LS BAND 5).
@@ -68,7 +73,7 @@ import nodomain.freeyourgadget.gadgetbridge.util.StringUtils;
  * </ul>
  *
  * <p>The band sends a login request on A501 after notifications are enabled.
- * The official app decodes A5 packets with expected commandVersion "AA01", so
+ * The reference client decodes A5 packets with expected commandVersion "AA01", so
  * the login response is: 01 + unix timestamp(4) + timezone code 0x50 + 02,
  * wrapped with commandVersion AA01 and the Lifesense CRC32. After that the
  * band pushes protobuf measurement data on A501.</p>
@@ -85,12 +90,42 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     private int currentFrameCount;
     private final Map<Integer, byte[]> currentFrames = new TreeMap<>();
 
+    // --- Battery (FCC8 GATT read, verified 2026-12-21) ---
+    // FCC8 response (9 bytes): [0..5] band MAC, [6] flag (0 normal / 1 charging),
+    // [7..8] battery voltage in mV, big-endian. Observed E40170XXXXXX 00 0E92 =
+    // 3730 mV, exactly matching the 0x51/0x57 voltage byte 213 (1600 + 10*213).
+    // Reference client behavior uses the same layout; the
+    // fcc0 service is the only source of the charging flag (the older 0x52
+    // "battery" byte was a constant 0x3C=60, actually a deltaUtc field, not %).
+    private static final int FCC8_BATTERY_MIN_MV = 3600; // 0% on the reference curve
+    private static final int FCC8_BATTERY_MAX_MV = 4100; // 100%
+    private static final int BATTERY_SANE_MIN_MV = 2500;
+    private static final int BATTERY_SANE_MAX_MV = 4600;
+    private static final long FCC8_BATTERY_POLL_INTERVAL_MS = 15 * 60 * 1000L;
+    private static final long FALLBACK_BATTERY_REPUBLISH_MS = 60 * 60 * 1000L;
+    private final Handler batteryPollHandler = new Handler(Looper.getMainLooper());
+    private final Runnable batteryPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            pollFcc8Battery();
+            batteryPollHandler.postDelayed(this, FCC8_BATTERY_POLL_INTERVAL_MS);
+        }
+    };
+    private volatile boolean fcc8Readable = false;
+    private volatile boolean fcc8Failed = false;
+    private long lastFcc8OkElapsedMs = 0;
+    private int lastBatteryLevel = -1;
+    private BatteryState lastBatteryState = BatteryState.UNKNOWN;
+    private long lastBatteryPublishElapsedMs = 0;
+
     public LSBand5Support() {
         super(LOG);
         LOG.warn("LSBAND5 support constructed");
 
         addSupportedService(LSBand5Constants.UUID_SERVICE_A5);
         addSupportedService(GattService.SERVICE_DEVICE_INFORMATION.uuid);
+        // Register FCC0 so FCC8 (real battery voltage/charging flag) is available.
+        addSupportedService(LSBand5Constants.UUID_SERVICE_FCC0);
 
         final IntentListener listener = intent -> {
             if (DeviceInfoProfile.ACTION_DEVICE_INFO.equals(intent.getAction())) {
@@ -154,8 +189,10 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         // The hourly baseline survives restarts: without it, every hour between
         // the restart and the next snapshot would lose its increments.
         restoreHourlyState();
+        rewindHealthConnectCursorOnce();
 
         purgeBogusBatterySamples();
+        purgeConstant60BatterySamples();
 
         deviceInfoProfile.requestDeviceInfo(builder);
 
@@ -173,9 +210,8 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         } else {
             LOG.warn("LSBAND5 A501 characteristic not found - no login request can be received");
         }
-        // The official app enables notifications on A501, A502 AND A503 of the
-        // A5 service (BluetoothGattHandler enable list + PedometerPairWorker
-        // case 10). Data pushes may arrive on A503, so subscribe to it too.
+        // Reference client behavior enables notifications on A501, A502 AND A503
+        // of the A5 service. Data pushes may arrive on A503, so subscribe to it too.
         final BluetoothGattCharacteristic notifyA503 =
                 getCharacteristic(LSBand5Constants.UUID_CHAR_A503);
         if (notifyA503 != null) {
@@ -186,8 +222,149 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             LOG.warn("LSBAND5 A502 characteristic not found - cannot answer login request");
         }
 
+        // Real battery: FCC8 read (reference client behavior). Verified on-device:
+        // 9 bytes = MAC(6) + flag(0 normal / 1 charging) + voltage mV(2, BE).
+        // Read once per connection here, then polled periodically.
+        final BluetoothGattCharacteristic fcc8 = getCharacteristic(LSBand5Constants.UUID_CHAR_FCC8);
+        fcc8Readable = fcc8 != null
+                && (fcc8.getProperties() & BluetoothGattCharacteristic.PROPERTY_READ) != 0;
+        fcc8Failed = false;
+        if (fcc8Readable) {
+            builder.read(fcc8);
+            LOG.warn("LSBAND5 queued FCC8 battery read (readable=true)");
+        } else {
+            LOG.warn("LSBAND5 FCC8 not readable (char={}) - battery will use 0x51/0x57 voltage byte fallback",
+                    fcc8);
+        }
+        scheduleBatteryPoll();
+
         builder.setDeviceState(GBDevice.State.INITIALIZED);
         return builder;
+    }
+
+    @Override
+    public void dispose() {
+        batteryPollHandler.removeCallbacksAndMessages(null);
+        super.dispose();
+    }
+
+    @Override
+    public boolean onCharacteristicRead(final BluetoothGatt gatt,
+                                        final BluetoothGattCharacteristic characteristic,
+                                        final byte[] value,
+                                        final int status) {
+        final String hex = value == null ? "null" : StringUtils.bytesToHex(value);
+        LOG.warn("LSBAND5 characteristic read uuid={} status={} len={} bytes={}",
+                characteristic.getUuid(), status, value == null ? -1 : value.length, hex);
+        if (LSBand5Constants.UUID_CHAR_FCC8.equals(characteristic.getUuid())) {
+            if (status == BluetoothGatt.GATT_SUCCESS && value != null && value.length >= 9) {
+                handleFcc8Battery(value);
+            } else {
+                fcc8Failed = true;
+                LOG.warn("LSBAND5 FCC8 battery read failed: status={} len={}",
+                        status, value == null ? -1 : value.length);
+            }
+            return true;
+        }
+        if (super.onCharacteristicRead(gatt, characteristic, value, status)) {
+            return true;
+        }
+        return false;
+    }
+
+    /** FCC8: MAC(6) + flag(1: 0 normal, 1 charging) + voltage mV(2, big-endian). */
+    private void handleFcc8Battery(final byte[] value) {
+        final int flagByte = value[6] & 0xff;
+        final int rawMv = ((value[7] & 0xff) << 8) | (value[8] & 0xff);
+        if (flagByte != 0 && flagByte != 1) {
+            fcc8Failed = true;
+            LOG.warn("LSBAND5 FCC8 invalid flag {} (rawMv={}), ignoring", flagByte, rawMv);
+            return;
+        }
+        if (rawMv < BATTERY_SANE_MIN_MV || rawMv > BATTERY_SANE_MAX_MV) {
+            fcc8Failed = true;
+            LOG.warn("LSBAND5 FCC8 voltage out of range: {}mV, ignoring", rawMv);
+            return;
+        }
+        fcc8Failed = false;
+        lastFcc8OkElapsedMs = SystemClock.elapsedRealtime();
+        final float voltage = rawMv / 1000f;
+        final int level = voltageToPercent(rawMv);
+        final BatteryState state = flagByte == 1
+                ? BatteryState.BATTERY_CHARGING : BatteryState.BATTERY_NORMAL;
+        LOG.warn("LSBAND5 FCC8 battery: {}mV flag={} -> {}% {}",
+                rawMv, flagByte, level, state);
+        publishBattery(level, state, voltage, true);
+    }
+
+    private static int voltageToPercent(final int rawMv) {
+        final float pct = (rawMv - FCC8_BATTERY_MIN_MV) * 100f
+                / (FCC8_BATTERY_MAX_MV - FCC8_BATTERY_MIN_MV);
+        return Math.max(0, Math.min(100, Math.round(pct)));
+    }
+
+    private void publishBattery(final int level, final BatteryState state,
+                                final float voltage, final boolean force) {
+        final long now = SystemClock.elapsedRealtime();
+        if (!force && level == lastBatteryLevel && state == lastBatteryState
+                && now - lastBatteryPublishElapsedMs < FALLBACK_BATTERY_REPUBLISH_MS) {
+            return;
+        }
+        lastBatteryLevel = level;
+        lastBatteryState = state;
+        lastBatteryPublishElapsedMs = now;
+        final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
+        batteryEvent.level = level;
+        batteryEvent.state = state;
+        batteryEvent.voltage = voltage;
+        handleGBDeviceEvent(batteryEvent);
+    }
+
+    private void scheduleBatteryPoll() {
+        batteryPollHandler.removeCallbacks(batteryPollRunnable);
+        batteryPollHandler.postDelayed(batteryPollRunnable, FCC8_BATTERY_POLL_INTERVAL_MS);
+    }
+
+    private void pollFcc8Battery() {
+        if (!isConnected() || !fcc8Readable) {
+            return;
+        }
+        final BluetoothGattCharacteristic fcc8 =
+                getCharacteristic(LSBand5Constants.UUID_CHAR_FCC8);
+        if (fcc8 == null || (fcc8.getProperties() & BluetoothGattCharacteristic.PROPERTY_READ) == 0) {
+            return;
+        }
+        try {
+            final TransactionBuilder builder = createTransactionBuilder("LSBAND5 battery poll");
+            builder.read(fcc8);
+            builder.queue();
+            LOG.info("LSBAND5 queued periodic FCC8 battery read");
+        } catch (final Exception e) {
+            LOG.warn("LSBAND5 failed to queue periodic FCC8 battery read", e);
+        }
+    }
+
+    /**
+     * Fallback when FCC8 is unavailable or its last read failed: every 0x51/0x57
+     * record carries battery voltage as byte 18: mV = 1600 + 10 * byte (10 mV
+     * resolution, verified 213 -> 3730 mV). No charging flag there, so state is
+     * UNKNOWN. Throttled: only publishes if level changed or after an hour.
+     */
+    private void maybeFallbackBatteryFromRecord(final int batteryByte) {
+        if (batteryByte <= 0) {
+            return;
+        }
+        if (fcc8Readable && !fcc8Failed) {
+            return; // FCC8 is the primary (1 mV + charging flag)
+        }
+        final int rawMv = 1600 + 10 * batteryByte;
+        if (rawMv < BATTERY_SANE_MIN_MV || rawMv > BATTERY_SANE_MAX_MV) {
+            return;
+        }
+        final int level = voltageToPercent(rawMv);
+        LOG.warn("LSBAND5 battery fallback from record voltage byte {} -> {}mV -> {}%",
+                batteryByte, rawMv, level);
+        publishBattery(level, BatteryState.UNKNOWN, rawMv / 1000f, false);
     }
 
     @Override
@@ -233,7 +410,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     }
 
     /**
-     * Official detection: the first byte of an A5 packet serial has bit 7 set.
+     * Reference client detection: the first byte of an A5 packet serial has bit 7 set.
      * Default push serial is 8000, login serials are typically 8xxx.
      */
     private static boolean isA5FrameStart(final byte[] value) {
@@ -251,7 +428,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             currentSerial = serial;
             currentTotalLength = totalLength;
             currentFrameCount = frameCount;
-            // PedometerWorker decodes A5 packets with expected commandVersion "AA01".
+            // Reference client decodes A5 packets with expected commandVersion "AA01".
             // When bytes 4..5 are AA01, that is the command version, not payload.
             if (value.length >= 6 && (value[4] & 0xff) == 0xAA && (value[5] & 0xff) == 0x01) {
                 currentCommandVersion = new byte[]{(byte) 0xAA, 0x01};
@@ -287,7 +464,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         if (totalLength <= 16) {
             return 1;
         }
-        // Official parser uses Math.ceil((length - 16) / 19.0) + 1.
+        // Reference client uses Math.ceil((length - 16) / 19.0) + 1.
         // Integer division here would treat a 22-byte login packet as 1 frame
         // and discard its continuation frame.
         return (int) Math.ceil((totalLength - 16) / 19.0) + 1;
@@ -331,7 +508,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     }
 
     /**
-     * Official PedometerWorker.analyzeDataPacket():
+     * Reference client packet handling:
      * - command 0x50 (PEDOMETER_DEVIE_INFO): reply with the 28-byte user info record.
      * - 0x51: real-time activity push (every ~20s while values change) carrying the
      *   DAY CUMULATIVE totals. They are differenced into per-interval increments
@@ -360,13 +537,14 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             handleHourlyHistory(payload);
             sendNormalAck(packetSerial, (byte) cmd, commandVersion);
         } else if (cmd == 0x52) {
-            // Periodic sleep/status push (~5 min, official upZippingData pattern):
-            //   52 | utc(4) | battery%(1) | 00 00 00 | ?(1) | sleepValue(1)
-            // Verified overnight: byte after utc stays constant at 60 (matches the
-            // band screen showing ~2/3 battery). The last byte moves 0-38 during
-            // sleep and 84-99 while active — it is the sleep/movement raw value
-            // (PedometerSleepData.addSleeps) that Lifesense uploads to its cloud
-            // verbatim; the heart-rate sensor was OFF, so it is NOT heart rate.
+            // Periodic sleep/status push (~5 min, reference client pattern):
+            //   52 | utc(4) | 3C 00 00 00 | 01 | sleepValue(1)
+            // The byte after utc is a constant 0x3C (=60), previously mistaken
+            // for a battery percentage; the sleep data structure has no
+            // battery field at all. Real battery comes from FCC8 (see
+            // handleFcc8Battery). The last byte moves 0-38 during sleep and
+            // 84-99 while active: the sleep/movement raw value
+            // that the reference client uploads verbatim.
             //
             // Thresholds calibrated against the user's own ground truth
             // (asleep 23:45, woke 06:00 tossing, up 06:50): the value jumps to
@@ -406,16 +584,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return;
         }
         final long utcSeconds = u32be(payload, 1) & 0xffffffffL;
-        final int batteryPercent = payload[5] & 0xff;
         final int sleepValue = payload[payload.length - 1] & 0xff;
 
-        if (batteryPercent >= 0 && batteryPercent <= 100) {
-            LOG.warn("LSBAND5 sleep push utc={} battery={} sleepValue={} confirmed={}",
-                    utcSeconds, batteryPercent, sleepValue, sleepConfirmed);
-            final GBDeviceEventBatteryInfo batteryEvent = new GBDeviceEventBatteryInfo();
-            batteryEvent.level = batteryPercent;
-            handleGBDeviceEvent(batteryEvent);
-        }
+        // No battery here: byte 5 is a constant 0x3C metadata field, not a
+        // percentage. Real battery is read from FCC8 (handleFcc8Battery).
+        LOG.warn("LSBAND5 sleep push utc={} sleepValue={} confirmed={}",
+                utcSeconds, sleepValue, sleepConfirmed);
 
         if (sleepConfirmed) {
             final ActivityKind kind = classifySleepValue(sleepValue);
@@ -485,7 +659,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         sample.setDistanceCm(0);
         sample.setActiveCalories(0);
         sample.setRawKind(kind.getCode());
-        // Official convention: sleep-stage samples carry intensity NOT_MEASURED
+        // Reference convention: sleep-stage samples carry intensity NOT_MEASURED
         // so the charts render them at their fixed stage heights (deep 0.10 /
         // light 0.15 / awake 0.25 on the normalized axis). Storing the raw
         // movement value here would break the chart scale.
@@ -633,6 +807,36 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             LOG.warn("LSBAND5 battery purge failed, will retry on next connect", e);
         }
     }
+
+    /**
+     * One-time cleanup of the v273-v286 fake battery: the 0x52 byte 5 was a
+     * constant 0x3C = 60 persisted as "60%" for every sleep push. Real battery
+     * starts with v287's FCC8 read, so remove every level==60 sample written
+     * since the 273 cutoff. Without this the battery chart shows a flat 60%
+     * line that abruptly drops to the true ~26% on upgrade.
+     */
+    private static final String PREF_CONSTANT60_BATTERY_PURGED = "lifesense_constant60_battery_purged";
+
+    private void purgeConstant60BatterySamples() {
+        final SharedPreferences prefs =
+                GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress());
+        if (prefs.getBoolean(PREF_CONSTANT60_BATTERY_PURGED, false)) {
+            return;
+        }
+        try (DBHandler db = GBApplication.acquireDB()) {
+            final DaoSession session = db.getDaoSession();
+            final Device device = DBHelper.getDevice(getDevice(), session);
+            session.getBatteryLevelDao().queryBuilder()
+                    .where(BatteryLevelDao.Properties.DeviceId.eq(device.getId()),
+                            BatteryLevelDao.Properties.Timestamp.ge(BOGUS_BATTERY_CUTOFF_UTC),
+                            BatteryLevelDao.Properties.Level.eq(60))
+                    .buildDelete().executeDeleteWithoutDetachingEntities();
+            prefs.edit().putBoolean(PREF_CONSTANT60_BATTERY_PURGED, true).apply();
+            LOG.warn("LSBAND5 purged constant-60% fake battery samples (0x52 misparse)");
+        } catch (final Exception e) {
+            LOG.warn("LSBAND5 constant-60 battery purge failed, will retry on next connect", e);
+        }
+    }
     private Long lastHourlyUtc;
     private long lastHourlySteps;
     private float lastHourlyKcal;
@@ -654,6 +858,8 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         final List<LSBand5ActivitySample> samples = new ArrayList<>();
         final List<long[]> records = new ArrayList<>(); // {utc, totalSteps}
         final List<Object[]> extras = new ArrayList<>(); // {totalKcal, totalDistMeters}
+        int latestBatteryByte = -1;
+        long latestBatteryUtc = -1;
         for (int i = 0; i < recordCount; i++) {
             final int o = 1 + i * 19; // skip command byte
             if (o + 19 > payload.length) {
@@ -665,7 +871,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             final int totalDistMeters = u16be(payload, o + 15);
             records.add(new long[]{utcSeconds, totalSteps});
             extras.add(new Object[]{totalKcal, totalDistMeters});
+            if (utcSeconds > latestBatteryUtc) {
+                latestBatteryUtc = utcSeconds;
+                latestBatteryByte = payload[o + 18] & 0xff;
+            }
         }
+        maybeFallbackBatteryFromRecord(latestBatteryByte);
         // sort by utc ascending
         final Integer[] order = new Integer[records.size()];
         for (int i = 0; i < order.length; i++) {
@@ -750,14 +961,15 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
      *
      * <p>This fills past days with hourly-resolution history (reconnect bursts
      * re-push snapshots covering previous days) while connected periods keep
-     * the finer 20 s realtime granularity, without double counting. Hours
-     * containing sleep samples are skipped entirely (spreading would cut the
-     * sleep session apart); other gaps are spread uniformly over the hour (see
-     * {@link #buildGapSamples}). The coverage check doubles as re-push dedup:
-     * stored gap samples make their hour "covered", so re-diffed bursts skip.
-     * Increments spanning more than {@link #HOURLY_SNAPSHOT_MAX_GAP_SECONDS}
-     * (missed snapshots) and midnight rollovers (negative delta) only
-     * re-baseline.</p>
+     * the finer 20 s realtime granularity, without double counting. Gap
+     * samples are spread uniformly over the uncovered window (see
+     * {@link #buildGapSamples}); when the span contains sleep samples the
+     * sleep-bearing hour buckets are excluded and the remainder is apportioned
+     * across the other buckets (see {@link #buildSleepAwareGapSamples}).
+     * Coverage is decided solely by {@code owed <= 0} (stored sums), which
+     * doubles as re-push dedup. Increments spanning more than
+     * {@link #HOURLY_SNAPSHOT_MAX_GAP_SECONDS} (missed snapshots) and midnight
+     * rollovers (negative delta) only re-baseline.</p>
      */
     /**
      * The first 0x51 push of a new session carries the band's cumulative
@@ -772,9 +984,11 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
      *
      * <p>Skipped when the window is longer than
      * {@link #BACKLOG_MAX_WINDOW_SECONDS} (multi-day gaps: the hourly
-     * snapshots reconcile those), when it contains sleep samples, or when
-     * nothing is actually owed (already filled, e.g. by a reconciliation that
-     * ran before the reconnect).</p>
+     * snapshots reconcile those), when it crosses an hour boundary (hourly
+     * snapshots reconcile exact hourly totals), or when nothing is actually
+     * owed (already filled, e.g. by a reconciliation that ran before the
+     * reconnect). Sleep-containing windows are split by hour bucket so only
+     * the sleep-bearing part is skipped.</p>
      */
     private void trySpreadBacklog(final long firstUtc,
                                   final int totalSteps,
@@ -821,10 +1035,6 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         }
 
         final HourStats win = inspectWindow(winStart, winEnd);
-        if (win.hasSleepSamples) {
-            LOG.warn("LSBAND5 backlog window contains sleep samples, skipping spread");
-            return;
-        }
         final int owedSteps = (int) backlogSteps - win.stepsSum;
         // kcal/dist owed can go slightly negative from re-baseline rounding
         // while steps owed stays positive (observed 2026-12-14: owed kcal=-0.6
@@ -836,11 +1046,25 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             return;
         }
 
-        final List<LSBand5ActivitySample> gapSamples =
-                buildGapSamples(win.lastSampleUtc, winEnd, owedSteps, owedKcal, owedDistM);
-        LOG.warn("LSBAND5 disconnect backlog spread over {}-{}s window: owed steps={} kcal={} dist={}m -> {} sample(s)",
-                winStart, winEnd, owedSteps, String.format("%.1f", owedKcal / 1000f), owedDistM,
-                gapSamples.size());
+        final List<LSBand5ActivitySample> gapSamples;
+        if (win.hasSleepSamples) {
+            // Only the sleep-containing sub-window is skipped, not the whole
+            // backlog (a single sleep sample used to discard every step of the
+            // window, see 2026-12-23 16:18).
+            gapSamples = buildSleepAwareGapSamples(winStart, winEnd, owedSteps, owedKcal, owedDistM);
+            if (gapSamples.isEmpty()) {
+                LOG.warn("LSBAND5 backlog window contains only sleep samples, skipping spread");
+                return;
+            }
+            LOG.warn("LSBAND5 disconnect backlog spread (sleep-aware split) over {}-{}s window: owed steps={} kcal={} dist={}m -> {} sample(s)",
+                    winStart, winEnd, owedSteps, String.format("%.1f", owedKcal / 1000f), owedDistM,
+                    gapSamples.size());
+        } else {
+            gapSamples = buildGapSamples(win.lastSampleUtc, winEnd, owedSteps, owedKcal, owedDistM);
+            LOG.warn("LSBAND5 disconnect backlog spread over {}-{}s window: owed steps={} kcal={} dist={}m -> {} sample(s)",
+                    winStart, winEnd, owedSteps, String.format("%.1f", owedKcal / 1000f), owedDistM,
+                    gapSamples.size());
+        }
         persistSamples(gapSamples);
     }
 
@@ -848,14 +1072,22 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         final int recordCount = countMeasurementRecords(payload);
         final List<long[]> records = new ArrayList<>(); // {utc, totalSteps}
         final List<Object[]> extras = new ArrayList<>(); // {totalKcal, totalDistMeters}
+        int latestBatteryByte = -1;
+        long latestBatteryUtc = -1;
         for (int i = 0; i < recordCount; i++) {
             final int o = 1 + i * 19; // skip command byte
             if (o + 19 > payload.length) {
                 break;
             }
-            records.add(new long[]{u32be(payload, o + 3) & 0xffffffffL, u24be(payload, o)});
+            final long utcSeconds = u32be(payload, o + 3) & 0xffffffffL;
+            records.add(new long[]{utcSeconds, u24be(payload, o)});
             extras.add(new Object[]{lFloat(payload, o + 9), u16be(payload, o + 15)});
+            if (utcSeconds > latestBatteryUtc) {
+                latestBatteryUtc = utcSeconds;
+                latestBatteryByte = payload[o + 18] & 0xff;
+            }
         }
+        maybeFallbackBatteryFromRecord(latestBatteryByte);
         // chronological order, mirroring handleRealtimeActivity
         final Integer[] order = new Integer[records.size()];
         for (int i = 0; i < order.length; i++) {
@@ -913,21 +1145,18 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             // Missed snapshots (band out of BLE range while the phone stays
             // behind) make this span several hours; the owed remainder minus
             // ALL stored samples in the span is still exact, so reconcile over
-            // the whole span instead of only its tail hour. The "covered up to
-            // the snapshot" check doubles as re-push dedup: once a fill sample
-            // exists at the snapshot time, re-diffed bursts skip.
+            // the whole span instead of only its tail hour.
+            //
+            // Deliberately NO "last sample within N seconds of the snapshot"
+            // shortcut: it silently dropped real step debt whenever the last
+            // stored sample happened to sit close to the hour end. On
+            // 2026-12-23 it discarded 34 steps at 07:14 (last sample 06:58:04,
+            // 115 s before the 06:59:59 snapshot; owed included the 12-step gap
+            // plus 22 steps in the final two minutes) and 22 steps at 12:00
+            // (last sample 11:59:38; the 22 steps absorbed by the 11:00:18
+            // cross-hour reconnect). The `owedSteps <= 0` check below is the
+            // real coverage test and already doubles as re-push dedup.
             final HourStats win = inspectWindow(spanStart, utcSeconds);
-            if (win.lastSampleUtc >= utcSeconds - 120) {
-                continue; // stored data reaches (almost) the snapshot — fully covered
-            }
-            if (win.hasSleepSamples) {
-                // Spreading steps into a sleeping span would cut the sleep
-                // session apart (the segmenter truncates on steps>0). Night
-                // steps are tiny; dropping the fill is the safer choice.
-                LOG.warn("LSBAND5 hourly window at utc={} contains sleep samples, skipping fill", utcSeconds);
-                continue;
-            }
-
             final int owedSteps = deltaSteps - win.stepsSum;
             // kcal/dist owed can go slightly negative from re-baseline rounding
             // (steps owed stays positive); clamp so no negative sample is stored.
@@ -937,11 +1166,32 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 continue; // fully covered (or rounding overshoot)
             }
 
-            final List<LSBand5ActivitySample> gapSamples =
-                    buildGapSamples(win.lastSampleUtc, utcSeconds, owedSteps, owedKcal, owedDistM);
-            LOG.warn("LSBAND5 hourly gap fill at utc={} owed steps={} kcal={} dist={}m -> {} sample(s)",
-                    utcSeconds, owedSteps, String.format("%.1f", owedKcal / 1000f), owedDistM,
-                    gapSamples.size());
+            final List<LSBand5ActivitySample> gapSamples;
+            if (win.hasSleepSamples) {
+                // Never skip the WHOLE span because one hour contains sleep:
+                // a false daytime nap (13:15-14:20) made the 2-hour span
+                // 14:00-16:00 "sleepy" and discarded the entire 195-step debt
+                // at 16:18 on 2026-12-23. Split at hour boundaries; only the
+                // sleep-bearing buckets are excluded (spreading steps into a
+                // sleep session cuts the segmenter apart) — the remaining
+                // buckets still receive their share of the owed totals.
+                gapSamples = buildSleepAwareGapSamples(spanStart, utcSeconds,
+                        owedSteps, owedKcal, owedDistM);
+                if (gapSamples.isEmpty()) {
+                    LOG.warn("LSBAND5 hourly gap at utc={} owed steps={} only overlaps sleep samples, skipping fill",
+                            utcSeconds, owedSteps);
+                    continue;
+                }
+                LOG.warn("LSBAND5 hourly gap fill at utc={} owed steps={} kcal={} dist={}m (sleep-aware split) -> {} sample(s)",
+                        utcSeconds, owedSteps, String.format("%.1f", owedKcal / 1000f),
+                        owedDistM, gapSamples.size());
+            } else {
+                gapSamples = buildGapSamples(win.lastSampleUtc, utcSeconds,
+                        owedSteps, owedKcal, owedDistM);
+                LOG.warn("LSBAND5 hourly gap fill at utc={} owed steps={} kcal={} dist={}m -> {} sample(s)",
+                        utcSeconds, owedSteps, String.format("%.1f", owedKcal / 1000f),
+                        owedDistM, gapSamples.size());
+            }
             samples.addAll(gapSamples);
         }
         if (!samples.isEmpty()) {
@@ -971,6 +1221,46 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                     .apply();
         } catch (final Exception e) {
             LOG.warn("LSBAND5 could not save hourly baseline", e);
+        }
+    }
+
+    /**
+     * v290 one-time repair: before this version, hourly reconciliation could backfill
+     * step samples hours in the past (e.g. 2026-12-24 07:00 moved 31 steps to 03:00:00),
+     * which Health Connect's forward-only cursor with its 1h late-sample lookback never
+     * picked up. On the first connect after the upgrade, rewind the ACTIVITY cursor to
+     * the earliest step sample of the last 36h so the next sync upserts the whole window
+     * and closes the GB-vs-HC gap. Per-minute clientRecordIds make the re-sync idempotent.
+     */
+    private static final String PREF_HC_REWIND_V290 = "lifesense_hc_rewind_v290_done";
+
+    private void rewindHealthConnectCursorOnce() {
+        final SharedPreferences prefs =
+                GBApplication.getDeviceSpecificSharedPrefs(getDevice().getAddress());
+        if (prefs.getBoolean(PREF_HC_REWIND_V290, false)) {
+            return;
+        }
+        try {
+            final long nowSec = System.currentTimeMillis() / 1000L;
+            final int since = (int) (nowSec - 36 * 3600L);
+            int earliestStepTs = Integer.MAX_VALUE;
+            try (DBHandler db = GBApplication.acquireDB()) {
+                final LSBand5SampleProvider provider =
+                        new LSBand5SampleProvider(getDevice(), db.getDaoSession());
+                for (final LSBand5ActivitySample s
+                        : provider.getAllActivitySamples(since, (int) nowSec)) {
+                    if (s.getSteps() > 0 && s.getTimestamp() < earliestStepTs) {
+                        earliestStepTs = s.getTimestamp();
+                    }
+                }
+            }
+            if (earliestStepTs != Integer.MAX_VALUE) {
+                HealthConnectUtils.rewindActivitySyncState(getDevice(), earliestStepTs);
+                LOG.warn("LSBAND5 v290 HC cursor rewind triggered at earliest step sample utc={}", earliestStepTs);
+            }
+            prefs.edit().putBoolean(PREF_HC_REWIND_V290, true).apply();
+        } catch (final Exception e) {
+            LOG.warn("LSBAND5 v290 HC cursor rewind failed, will retry on next connect", e);
         }
     }
 
@@ -1010,9 +1300,26 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                                                         final int owedKcal,
                                                         final int owedDistM) {
         final List<LSBand5ActivitySample> out = new ArrayList<>();
-        // Minute-aligned uncovered window: minute buckets fully inside
-        // (lastSampleUtc, utcSeconds], stamped mid-minute so each lands in its
-        // own [mm:00, mm:01) record.
+        if (utcSeconds <= lastSampleUtc) {
+            // No free second left in the window (e.g. a stored sample sits
+            // exactly on the window end). Never reuse lastSampleUtc: the
+            // primary key (timestamp, deviceId) would replace that stored
+            // sample (observed 2026-12-23 08:47:30: a 3-step spread sample
+            // overwrote a 13-step realtime sample, net -10 steps). Put the
+            // owed remainder one second later; the next reconciliation window
+            // queries from utcSeconds+1 and credits it against its own debt.
+            LOG.warn("LSBAND5 gap window empty (lastSampleUtc={} >= end={}), deferring owed steps={}",
+                    lastSampleUtc, utcSeconds, owedSteps);
+            out.add(buildActivitySample(lastSampleUtc + 1, owedSteps, owedKcal, owedDistM * 100));
+            return out;
+        }
+        // Uncovered window (lastSampleUtc, utcSeconds]. Buckets are minute
+        // aligned so each spread sample lands in its own minute; their stamps
+        // are clamped strictly inside the window: >= lastSampleUtc+1 (the
+        // midpoint of a partial first minute can fall at/before lastSampleUtc)
+        // and <= utcSeconds (the midpoint of a partial last minute can fall
+        // after the window end, where the next realtime sample would overwrite
+        // it).
         final long firstBucketEnd = ((lastSampleUtc + 1 + 59) / 60) * 60;
         final long lastBucketEnd = ((utcSeconds + 59) / 60) * 60;
         final int minutes = (int) Math.max(1, (lastBucketEnd - firstBucketEnd) / 60);
@@ -1031,7 +1338,119 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             final int s = stepsBase + (i < stepsRem ? 1 : 0);
             final int k = kcalBase + (i < kcalRem ? 1 : 0);
             final int d = distBase + (i < distRem ? 1 : 0);
-            out.add(buildActivitySample(firstBucketEnd + i * 60 - 30, s, k, d * 100));
+            long stamp = firstBucketEnd + i * 60L - 30;
+            if (stamp <= lastSampleUtc) {
+                stamp = lastSampleUtc + 1;
+            } else if (stamp > utcSeconds) {
+                stamp = utcSeconds;
+            }
+            out.add(buildActivitySample(stamp, s, k, d * 100));
+        }
+        return out;
+    }
+
+    private static final class FillBucket {
+        final long end;
+        final long lastSampleUtc;
+        final long weightSeconds; // uncovered duration of this bucket
+        int steps;
+        int kcal;
+        int distM;
+
+        FillBucket(final long end, final long lastSampleUtc, final long weightSeconds) {
+            this.end = end;
+            this.lastSampleUtc = lastSampleUtc;
+            this.weightSeconds = weightSeconds;
+        }
+    }
+
+    /**
+     * Sleep-aware variant of {@link #buildGapSamples} for spans that contain
+     * sleep samples: split (spanStart, spanEnd] at hour boundaries, drop the
+     * buckets that contain sleep samples (so spreading never cuts a sleep
+     * session apart), and apportion the owed totals across the remaining
+     * buckets in proportion to their uncovered duration. Total steps/kcal/
+     * distance are conserved exactly (leftover remainder goes to the last
+     * fillable bucket).
+     *
+     * <p>Why this exists: on 2026-12-23 a false daytime nap (13:15-14:20) made
+     * the whole multi-hour reconciliation span (13:59:59-15:59:59] "contain
+     * sleep samples", so 195 real steps owed for the 15:47-15:59 gap were
+     * discarded. The hour 15:00-16:00 had no sleep samples at all.</p>
+     */
+    private static final int MIN_SLEEP_AWARE_BUCKET_WEIGHT_SECONDS = 60;
+
+    private List<LSBand5ActivitySample> buildSleepAwareGapSamples(final long spanStart,
+                                                                  final long spanEnd,
+                                                                  final int owedSteps,
+                                                                  final int owedKcal,
+                                                                  final int owedDistM) {
+        final List<FillBucket> buckets = new ArrayList<>();
+        boolean hadNonSleepWindow = false;
+        long cursor = spanStart;
+        while (cursor < spanEnd) {
+            final long nextHour = (cursor / 3600 + 1) * 3600;
+            final long end = Math.min(nextHour, spanEnd);
+            final HourStats st = inspectWindow(cursor, end);
+            if (!st.hasSleepSamples) {
+                final long weight = Math.max(0, end - st.lastSampleUtc);
+                if (weight > 0) {
+                    hadNonSleepWindow = true;
+                    if (weight >= MIN_SLEEP_AWARE_BUCKET_WEIGHT_SECONDS) {
+                        buckets.add(new FillBucket(end, st.lastSampleUtc, weight));
+                    }
+                }
+            }
+            cursor = end;
+        }
+        final List<LSBand5ActivitySample> out = new ArrayList<>();
+        if (buckets.isEmpty()) {
+            if (hadNonSleepWindow) {
+                // Only a sub-minute non-sleep sliver remained (typical for a span start at
+                // HH:59:59, whose first hour bucket is one second wide). Letting that sliver
+                // absorb the whole debt placed e.g. 31 morning steps at 03:00:00, hours before
+                // the user woke up, and long behind the Health Connect sync cursor. Place the
+                // debt at the span end instead; the caller rewinds HC's cursor when needed.
+                LOG.warn("LSBAND5 sleep-aware gap fill: only sub-minute non-sleep window in ({},{}], placing owed steps={} at span end",
+                        spanStart, spanEnd, owedSteps);
+                return buildGapSamples(spanEnd - 1, spanEnd, owedSteps, owedKcal, owedDistM);
+            }
+            return out;
+        }
+        long totalWeight = 0;
+        for (final FillBucket b : buckets) {
+            totalWeight += b.weightSeconds;
+        }
+        if (totalWeight <= 0) {
+            return out;
+        }
+        int remSteps = owedSteps;
+        int remKcal = owedKcal;
+        int remDist = owedDistM;
+        for (int i = 0; i < buckets.size(); i++) {
+            final FillBucket b = buckets.get(i);
+            final boolean last = i == buckets.size() - 1;
+            final int allocSteps;
+            final int allocKcal;
+            final int allocDist;
+            if (last) {
+                // Same-bucket path if the last fillable bucket is the only one
+                // with weight; otherwise keep the integer remainder here.
+                allocSteps = remSteps;
+                allocKcal = remKcal;
+                allocDist = remDist;
+            } else {
+                allocSteps = (int) Math.min(remSteps, (long) owedSteps * b.weightSeconds / totalWeight);
+                allocKcal = (int) Math.min(remKcal, (long) owedKcal * b.weightSeconds / totalWeight);
+                allocDist = (int) Math.min(remDist, (long) owedDistM * b.weightSeconds / totalWeight);
+            }
+            remSteps -= allocSteps;
+            remKcal -= allocKcal;
+            remDist -= allocDist;
+            if (allocSteps <= 0 && allocKcal <= 0 && allocDist <= 0) {
+                continue;
+            }
+            out.addAll(buildGapSamples(b.lastSampleUtc, b.end, allocSteps, allocKcal, allocDist));
         }
         return out;
     }
@@ -1125,6 +1544,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         // activity samples (0x51) and may have earlier utc values, so a
         // "newer than last" baseline would wrongly drop them.
         final List<LSBand5ActivitySample> fresh = new ArrayList<>();
+        long earliestRetroStepTs = Long.MAX_VALUE;
         try (DBHandler db = GBApplication.acquireDB()) {
             final DaoSession session = db.getDaoSession();
             final LSBand5SampleProvider provider =
@@ -1132,24 +1552,56 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
             final Device device = DBHelper.getDevice(getDevice(), session);
             final User user = DBHelper.getUser(session);
             for (final LSBand5ActivitySample s : samples) {
-                final java.util.List<LSBand5ActivitySample> existing =
-                        provider.getAllActivitySamples(s.getTimestamp(), s.getTimestamp());
+                final int wantedTs = s.getTimestamp();
+                long ts = wantedTs;
                 boolean duplicate = false;
-                for (final LSBand5ActivitySample e : existing) {
-                    if (e.getSteps() == s.getSteps()
-                            && e.getHeartRate() == s.getHeartRate()
-                            && e.getRawKind() == s.getRawKind()) {
+                boolean placed = false;
+                for (int shift = 0; shift <= 60; shift++) {
+                    final java.util.List<LSBand5ActivitySample> existing =
+                            provider.getAllActivitySamples((int) ts, (int) ts);
+                    if (existing.isEmpty()) {
+                        placed = true;
+                        break;
+                    }
+                    boolean same = false;
+                    for (final LSBand5ActivitySample e : existing) {
+                        if (e.getSteps() == s.getSteps()
+                                && e.getHeartRate() == s.getHeartRate()
+                                && e.getRawKind() == s.getRawKind()) {
+                            same = true;
+                            break;
+                        }
+                    }
+                    if (same) {
                         duplicate = true;
                         break;
                     }
+                    // Occupied by different data: addGBActivitySamples does
+                    // insertOrReplace on (timestamp, deviceId), so writing here
+                    // would silently destroy the existing sample. Probe forward
+                    // for a free second instead and log the shift.
+                    ts++;
                 }
                 if (duplicate) {
                     continue;
+                }
+                if (!placed) {
+                    LOG.warn("LSBAND5 no free timestamp within 60s after {}, dropping sample with {} steps",
+                            wantedTs, s.getSteps());
+                    continue;
+                }
+                if (ts != wantedTs) {
+                    LOG.warn("LSBAND5 sample timestamp {} already occupied by a different sample, storing at {} instead",
+                            wantedTs, ts);
+                    s.setTimestamp((int) ts);
                 }
                 s.setDeviceId(device.getId());
                 s.setUserId(user.getId());
                 s.setProvider(provider);
                 fresh.add(s);
+                if (s.getSteps() > 0 && s.getTimestamp() < earliestRetroStepTs) {
+                    earliestRetroStepTs = s.getTimestamp();
+                }
             }
             if (fresh.isEmpty()) {
                 LOG.warn("LSBAND5 all {} samples already stored, skipping", samples.size());
@@ -1160,6 +1612,14 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         } catch (final Exception e) {
             LOG.error("LSBAND5 failed to store activity samples", e);
             return;
+        }
+        // Gap/backlog fills are stamped in the past (sometimes hours ago). Health Connect
+        // sync is forward-only with a 1h late-sample lookback, so without rewinding the
+        // ACTIVITY cursor those step samples would never be synced and HC/FakeMeter would
+        // permanently trail GB. Rewind before signaling so the next sync upserts them.
+        final long nowSec = System.currentTimeMillis() / 1000L;
+        if (earliestRetroStepTs != Long.MAX_VALUE && earliestRetroStepTs < nowSec - 120) {
+            HealthConnectUtils.rewindActivitySyncState(getDevice(), earliestRetroStepTs);
         }
         // Signal new data so the dashboard card refreshes and Health Connect
         // auto-sync (if enabled) picks the samples up with its debounce.
@@ -1179,7 +1639,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
                 | ((long) (b[o + 2] & 0xff) << 8) | (b[o + 3] & 0xff);
     }
 
-    /** Official toSFloat: first nibble = signed exponent, remaining 3 hex digits = mantissa. */
+    /** Decode sfloat: first nibble = signed exponent, remaining 3 hex digits = mantissa. */
     private static float sFloat(final byte[] b, final int o) {
         final int raw = ((b[o] & 0xff) << 8) | (b[o + 1] & 0xff);
         int exponent = (raw >>> 12) & 0xf;
@@ -1190,7 +1650,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         return (float) (mantissa * Math.pow(10.0, exponent));
     }
 
-    /** Official toFloat: first byte (signed) = exponent, remaining 3 bytes = mantissa. */
+    /** Decode float: first byte (signed) = exponent, remaining 3 bytes = mantissa. */
     private static float lFloat(final byte[] b, final int o) {
         int exponent = b[o]; // signed byte
         final int mantissa = u24be(b, o + 1);
@@ -1235,14 +1695,14 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     }
 
     /**
-     * Official getPedometerUserInfoByte(...): 28 bytes.
-     * [0]=0x50, [1..4]=unix ts, [5..8]=weight float kg BE (official clamps 5..300),
+     * User info record: 28 bytes.
+     * [0]=0x50, [1..4]=unix ts, [5..8]=weight float kg BE (reference client clamps 5..300),
      * [9..12]=height float m BE (clamped 0.5..3.0), [13]=target STEP(1),
      * [14..17]=weekly step target BE, [18..21]=0 (clearData=0),
      * [22]=0, [23]=heart rate detect enable, [24..27]=detect disable window 08:00-22:00.
      *
      * <p>Weight, height and the step goal come from the Gadgetbridge user profile
-     * instead of the official app's hardcoded defaults (70 kg / 1.75 m / 100000
+     * instead of the reference client's hardcoded defaults (70 kg / 1.75 m / 100000
      * weekly steps), so the band's calorie and distance estimates are based on
      * what the user actually entered. The band's own weekly goal semantics is
      * approximated as 7 × the GB daily step goal. Gender / age are not part of
@@ -1254,7 +1714,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
         final ActivityUser user = new ActivityUser();
         float weightKg = user.getWeightKg();
         if (weightKg <= 0f) {
-            weightKg = 70f; // official default when the profile has no weight
+            weightKg = 70f; // reference client default when the profile has no weight
         }
         weightKg = Math.max(5f, Math.min(300f, weightKg));
         float heightM = user.getHeightCm() / 100f;
@@ -1325,7 +1785,7 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
 
     /**
      * 01 + unix timestamp (4 bytes BE) + timezone code + 02.
-     * With commandVersion AA01 the official app uses getTimezoneCode() => 0x50
+     * With commandVersion AA01 the reference client encodes the timezone as 0x50
      * for UTC+8; without it uses the raw hour offset (0x08).
      */
     private static byte[] buildAuthCommand(final boolean hasCommandVersion) {
@@ -1344,12 +1804,12 @@ public class LSBand5Support extends AbstractBTLESingleDeviceSupport {
     }
 
     /**
-     * Official encodePackage(serial, command, commandVersion) with multi-frame
+     * A5 packet encoding with commandVersion and multi-frame
      * splitting, required because Android BLE writes are limited to 20 payload
      * bytes (MTU 23 - 3). A 38-byte single-frame user info response gets
      * truncated at 21 bytes and the band rejects the CRC.
      *
-     * <p>Official logic: body = [commandVersion] + command; data = body + crc32(body);
+     * <p>Layout logic: body = [commandVersion] + command; data = body + crc32(body);
      * totalLength = data.length; frame count = 1 if totalLength &le; 16,
      * otherwise ceil((totalLength - 16) / 19) + 1.
      * Frame 1 = serial(2) + totalLength(1) + seq(1) + data[0:16];
